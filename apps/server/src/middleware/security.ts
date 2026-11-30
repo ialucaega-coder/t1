@@ -108,9 +108,11 @@ function timingSafeEqual(a: string, b: string): boolean {
 // reemplaza a la validación de esquema (Zod), pero reduce la
 // superficie de ataque para XSS almacenado/reflejado.
 
-const EVENT_HANDLER_RE = /\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
+const EVENT_HANDLER_RE = /(?:^|\s)on\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
 const JS_PROTOCOL_RE = /javascript\s*:/gi;
 const DATA_HTML_RE = /data\s*:\s*text\/html/gi;
+/** Tope de pasadas de sanitizeString (cada una es lineal). */
+const MAX_SANITIZE_PASSES = 10;
 
 /**
  * Quita secuencias tipo `<...>` (etiquetas HTML, incluido <script> y atributos
@@ -151,10 +153,18 @@ function stripTagsLinear(value: string): string {
  * son de tiempo lineal (sin regex con backtracking catastrófico).
  */
 export function sanitizeString(value: string): string {
-  let out = stripTagsLinear(value);
-  out = out.replace(EVENT_HANDLER_RE, '');
-  out = out.replace(JS_PROTOCOL_RE, '');
-  out = out.replace(DATA_HTML_RE, '');
+  // Repetir hasta que no cambie: quitar una etiqueta puede volver a juntar un patrón
+  // partido (p. ej. "on<b>click</b>=" -> "onclick="). Con tope de pasadas para mantener el
+  // costo acotado; cada pasada es lineal.
+  let out = value;
+  for (let pass = 0; pass < MAX_SANITIZE_PASSES; pass++) {
+    const prev = out;
+    out = stripTagsLinear(out);
+    out = out.replace(EVENT_HANDLER_RE, '');
+    out = out.replace(JS_PROTOCOL_RE, '');
+    out = out.replace(DATA_HTML_RE, '');
+    if (out === prev) break;
+  }
   return out;
 }
 
