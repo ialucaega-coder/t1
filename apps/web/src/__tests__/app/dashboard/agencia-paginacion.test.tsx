@@ -56,7 +56,7 @@ describe('AgenciaPage: paginación y búsqueda en el server', () => {
     expect(api.getClients).toHaveBeenLastCalledWith({ page: 2, pageSize: 100, search: undefined });
     expect(screen.getByText('Negocio 150')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cargar más' })).toBeNull();
-  });
+  }, 15_000); // 150 negocios con cobertura en un runner lento superan el default de 5 s.
 
   it('sin más páginas no muestra "Cargar más"', async () => {
     api.getClients.mockResolvedValue({ data: clientsOf(1, 3), total: 3 });
