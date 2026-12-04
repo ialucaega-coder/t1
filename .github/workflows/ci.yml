@@ -113,7 +113,7 @@ jobs:
 
       # Cachea node_modules entre ejecuciones usando el hash de package-lock.json.
       - name: Cachear node_modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             node_modules
@@ -146,7 +146,7 @@ jobs:
           cache: npm
 
       - name: Cachear node_modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             node_modules
@@ -205,7 +205,7 @@ jobs:
           cache: npm
 
       - name: Cachear node_modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             node_modules
@@ -360,7 +360,7 @@ jobs:
           cache: npm
 
       - name: Cachear node_modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             node_modules
@@ -372,7 +372,7 @@ jobs:
 
       # Cache de artefactos de Turborepo para acelerar builds incrementales.
       - name: Cachear Turbo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .turbo
           key: ${{ runner.os }}-turbo-${{ github.sha }}
