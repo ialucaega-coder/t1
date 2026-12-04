@@ -15,7 +15,7 @@ vi.mock('../../lib/prisma', () => ({
       create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), count: vi.fn(),
       updateMany: vi.fn(), findFirstOrThrow: vi.fn(),
     },
-    transaction: { create: vi.fn(), findFirst: vi.fn() },
+    transaction: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
     connection: { findFirst: vi.fn(), create: vi.fn() },
     $transaction: vi.fn(),
     $executeRaw: vi.fn(),
@@ -31,6 +31,16 @@ vi.mock('../../middleware/auth', () => ({
   requireStaff: (req: Request, res: Response, next: NextFunction) => {
     if (req.auth?.role === 'CLIENT') {
       res.status(403).json({ error: 'Insufficient permissions' });
+      return;
+    }
+    next();
+  },
+}));
+// La capacidad se prueba aparte: el header x-deny-capability simula no tenerla.
+vi.mock('../../middleware/capability', () => ({
+  requireCapability: (cap: string) => (req: Request, res: Response, next: NextFunction) => {
+    if (req.header('x-deny-capability') === cap) {
+      res.status(403).json({ error: 'Esta herramienta no está disponible en tu plan o tu rol.', capability: cap });
       return;
     }
     next();
@@ -85,7 +95,9 @@ describe('routes/orders — POST / (idempotencia)', () => {
 
     expect(res.status).toBe(201);
     expect(prisma.order.create).toHaveBeenCalledTimes(1);
-    expect(prisma.connection.create).not.toHaveBeenCalled(); // sin clave no registra idempotencia
+    // Sin clave no registra idempotencia (sí el registro de stock del pedido).
+    const types = mock(prisma.connection.create).mock.calls.map((c) => c[0].data.type);
+    expect(types).not.toContain('ORDER_IDEMPOTENCY');
     // El aviso va por la cola de avisos (con jobId idempotente en el servicio), con ids y negocio.
     expect(mock(queueNotification)).toHaveBeenCalledWith(expect.objectContaining({ event: 'order-created', businessId: 'biz_1' }));
   });
@@ -423,6 +435,11 @@ describe('routes/orders — PATCH /:id/status (transiciones)', () => {
     vi.clearAllMocks();
     mock(prisma.order.updateMany).mockResolvedValue({ count: 1 });
     mock(prisma.order.findFirstOrThrow).mockResolvedValue({ id: 'order_1', status: 'X', totalPrice: 1, clientId: 'c' });
+    // Cancelar corre en una transacción (sin registro de stock ni venta en estas pruebas).
+    mock(prisma.$transaction).mockImplementation((cb: (tx: typeof prisma) => unknown) => cb(prisma));
+    mock(prisma.$executeRaw).mockResolvedValue(undefined);
+    mock(prisma.connection.findFirst).mockResolvedValue(null);
+    mock(prisma.transaction.findMany).mockResolvedValue([]);
   });
 
   const setCurrent = (status: string | null) =>
@@ -534,5 +551,176 @@ describe('routes/orders — PATCH /:id/notes (nota interna)', () => {
   it('un CLIENT no puede editar notas (403)', async () => {
     const res = await request(app).patch('/api/orders/order_1/notes').set('x-test-role', 'CLIENT').send({ notes: 'x' });
     expect(res.status).toBe(403);
+  });
+});
+
+describe('routes/orders — POST / solo para el equipo con la capacidad catalog', () => {
+  const app = buildApp();
+  const body = { items: [{ productId: 'prod_1', quantity: 1 }], paymentMethod: 'CASH', clientId: 'otro_cliente' };
+
+  beforeEach(() => vi.clearAllMocks());
+
+  it('un CLIENT no puede crear pedidos (ni a nombre de otro cliente): 403 sin venta ni descuento', async () => {
+    const res = await request(app).post('/api/orders').set('x-test-role', 'CLIENT').send(body);
+    expect(res.status).toBe(403);
+    expect(prisma.product.findMany).not.toHaveBeenCalled();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('un miembro del equipo sin la capacidad catalog recibe 403', async () => {
+    const res = await request(app).post('/api/orders').set('x-deny-capability', 'catalog').send(body);
+    expect(res.status).toBe(403);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('routes/orders — POST / anota el stock descontado', () => {
+  const app = buildApp();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mock(prisma.order.create).mockResolvedValue({ id: 'order_1', totalPrice: 400 });
+    mock(prisma.transaction.create).mockResolvedValue({ id: 'tx_1' });
+    mock(prisma.connection.findFirst).mockResolvedValue(null);
+    mock(prisma.connection.create).mockResolvedValue({ id: 'conn_1' });
+    mock(prisma.$transaction).mockImplementation((cb: (tx: typeof prisma) => unknown) => cb(prisma));
+    mock(prisma.product.updateMany).mockResolvedValue({ count: 1 });
+  });
+
+  it('registra cantidad y si el producto llevaba stock (>0) o era "sin control" (<=0)', async () => {
+    mock(prisma.product.findMany)
+      .mockResolvedValueOnce([
+        { id: 'prod_a', price: 100, name: 'A', businessId: 'biz_1' },
+        { id: 'prod_b', price: 100, name: 'B', businessId: 'biz_1' },
+      ])
+      // Stock DESPUÉS del descuento, leído dentro de la transacción.
+      .mockResolvedValueOnce([{ id: 'prod_a', stock: 3 }, { id: 'prod_b', stock: -2 }]);
+
+    const res = await request(app).post('/api/orders').send({
+      items: [{ productId: 'prod_b', quantity: 2 }, { productId: 'prod_a', quantity: 2 }], paymentMethod: 'CASH',
+    });
+
+    expect(res.status).toBe(201);
+    const record = mock(prisma.connection.create).mock.calls.find((c) => c[0].data.type === 'ORDER_STOCK')![0].data;
+    expect(record).toMatchObject({ businessId: 'biz_1', isActive: false });
+    expect(record.config).toEqual({
+      orderId: 'order_1',
+      items: [
+        { productId: 'prod_a', quantity: 2, tracked: true }, // tenía 5
+        { productId: 'prod_b', quantity: 2, tracked: false }, // tenía 0: sin control
+      ],
+    });
+  });
+});
+
+describe('routes/orders — cancelar repone stock y registra el reembolso', () => {
+  const app = buildApp();
+  const STOCK = (items: object[]) => ({ config: { orderId: 'order_1', items } });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mock(prisma.$transaction).mockImplementation((cb: (tx: typeof prisma) => unknown) => cb(prisma));
+    mock(prisma.$executeRaw).mockResolvedValue(undefined);
+    // Fuera del lock y dentro: el pedido está PREPARING.
+    mock(prisma.order.findFirst).mockResolvedValue({ id: 'order_1', status: 'PREPARING' });
+    mock(prisma.order.updateMany).mockResolvedValue({ count: 1 });
+    mock(prisma.order.findFirstOrThrow).mockResolvedValue({ id: 'order_1', status: 'CANCELLED', totalPrice: 2500, clientId: 'c' });
+    mock(prisma.product.updateMany).mockResolvedValue({ count: 1 });
+    mock(prisma.connection.findFirst).mockResolvedValue(STOCK([{ productId: 'prod_a', quantity: 2, tracked: true }]));
+    mock(prisma.transaction.findMany).mockResolvedValue([{ amount: '2500.00', type: 'SALE', paymentMethod: 'CARD' }]);
+    mock(prisma.transaction.create).mockResolvedValue({ id: 'tx_refund' });
+  });
+
+  const cancel = () => request(app).patch('/api/orders/order_1/status').send({ status: 'CANCELLED' });
+
+  it('toma un advisory lock por pedido dentro de la transacción', async () => {
+    await cancel();
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    const lockArgs = mock(prisma.$executeRaw).mock.calls[0];
+    expect((lockArgs[0] as string[]).join('?')).toContain('pg_advisory_xact_lock');
+    expect(lockArgs[1]).toBe('order-cancel:biz_1:order_1');
+  });
+
+  it('repone exactamente lo descontado de un producto con stock', async () => {
+    await cancel();
+    expect(mock(prisma.product.updateMany).mock.calls).toEqual([
+      [{ where: { id: 'prod_a', businessId: 'biz_1' }, data: { stock: { increment: 2 } } }],
+    ]);
+  });
+
+  it('a un producto "sin control" le devuelve lo restado sin pasar de 0', async () => {
+    mock(prisma.connection.findFirst).mockResolvedValue(STOCK([{ productId: 'prod_s', quantity: 3, tracked: false }]));
+    mock(prisma.product.updateMany).mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
+
+    await cancel();
+
+    const calls = mock(prisma.product.updateMany).mock.calls.map((c) => c[0]);
+    // Primero: solo si quedó en -3 o menos se suman las 3 unidades.
+    expect(calls[0]).toEqual({ where: { id: 'prod_s', businessId: 'biz_1', stock: { lte: -3 } }, data: { stock: { increment: 3 } } });
+    // Si no (se recontó en el medio), solo se lleva a 0 lo que siga negativo: nunca se suma stock.
+    expect(calls[1]).toEqual({ where: { id: 'prod_s', businessId: 'biz_1', stock: { lt: 0 } }, data: { stock: 0 } });
+  });
+
+  it('registra un REFUND por el monto de la venta, con su método de pago y referenciando el pedido', async () => {
+    const res = await cancel();
+    expect(res.status).toBe(200);
+    expect(prisma.transaction.create).toHaveBeenCalledTimes(1);
+    expect(mock(prisma.transaction.create).mock.calls[0][0].data).toMatchObject({
+      type: 'REFUND', amount: 2500, paymentMethod: 'CARD', orderId: 'order_1', businessId: 'biz_1', reference: 'ORD-ORDER_1',
+    });
+    expect(res.body.cancellation).toEqual({ stockRecorded: true, refundedAmount: 2500 });
+  });
+
+  it('sin venta registrada no crea ningún reembolso', async () => {
+    mock(prisma.transaction.findMany).mockResolvedValue([]);
+    const res = await cancel();
+    expect(prisma.transaction.create).not.toHaveBeenCalled();
+    expect(res.body.cancellation.refundedAmount).toBe(0);
+  });
+
+  it('si la venta ya tiene su reembolso no se registra otro', async () => {
+    mock(prisma.transaction.findMany).mockResolvedValue([
+      { amount: '2500.00', type: 'SALE', paymentMethod: 'CARD' },
+      { amount: '2500.00', type: 'REFUND', paymentMethod: 'CARD' },
+    ]);
+    await cancel();
+    expect(prisma.transaction.create).not.toHaveBeenCalled();
+  });
+
+  it('pedido viejo sin registro de stock: no toca el stock pero sí registra el reembolso', async () => {
+    mock(prisma.connection.findFirst).mockResolvedValue(null);
+    const res = await cancel();
+    expect(prisma.product.updateMany).not.toHaveBeenCalled();
+    expect(prisma.transaction.create).toHaveBeenCalledTimes(1);
+    expect(res.body.cancellation).toEqual({ stockRecorded: false, refundedAmount: 2500 });
+  });
+
+  it('cancelación concurrente: si dentro del lock ya está CANCELLED no repone, no reembolsa ni avisa', async () => {
+    mock(prisma.order.findFirst)
+      .mockResolvedValueOnce({ id: 'order_1', status: 'PREPARING' }) // lectura previa
+      .mockResolvedValueOnce({ id: 'order_1', status: 'CANCELLED' }); // dentro del lock: ganó la otra request
+    const res = await cancel();
+    expect(res.status).toBe(200);
+    expect(prisma.order.updateMany).not.toHaveBeenCalled();
+    expect(prisma.product.updateMany).not.toHaveBeenCalled();
+    expect(prisma.transaction.create).not.toHaveBeenCalled();
+    expect(mock(queueNotification)).not.toHaveBeenCalled();
+  });
+
+  it('si el pedido avanzó a ENTREGADO antes de tomar el lock: 409 sin reponer ni reembolsar', async () => {
+    mock(prisma.order.findFirst)
+      .mockResolvedValueOnce({ id: 'order_1', status: 'READY' })
+      .mockResolvedValueOnce({ id: 'order_1', status: 'DELIVERED' });
+    const res = await cancel();
+    expect(res.status).toBe(409);
+    expect(prisma.product.updateMany).not.toHaveBeenCalled();
+    expect(prisma.transaction.create).not.toHaveBeenCalled();
+  });
+
+  it('avanzar de estado (no cancelar) no repone stock ni registra reembolso', async () => {
+    await request(app).patch('/api/orders/order_1/status').send({ status: 'READY' });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(prisma.product.updateMany).not.toHaveBeenCalled();
+    expect(prisma.transaction.create).not.toHaveBeenCalled();
   });
 });

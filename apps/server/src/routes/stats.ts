@@ -8,6 +8,7 @@ import { validateQuery } from '../middleware/validate';
 import { dateRangeQuerySchema, type DateRangeQuery } from '../validators/dateRange';
 import { resolveRange, windowFilter, prevWindowFilter, bookingWindowFilter, bookingPrevWindowFilter, type ResolvedRange } from '../services/analytics/range';
 import { ANALYTICS_TZ, arDayMonthLabel, arWeekdayLabel } from '../services/analytics/time';
+import { netRevenue } from '../services/analytics/revenue';
 
 const router = Router();
 
@@ -63,8 +64,8 @@ router.get(
       monthBookings,
       lastMonthBookings,
       totalClients,
-      monthRevenue,
-      lastMonthRevenue,
+      currentRevenue,
+      prevRevenue,
       activeServices,
       totalProducts,
       noShows,
@@ -74,8 +75,8 @@ router.get(
       prisma.booking.count({ where: { businessId, date: bookCurWin } }),
       prisma.booking.count({ where: { businessId, date: bookPrevWin } }),
       prisma.user.count({ where: { businessId, role: 'CLIENT' } }),
-      prisma.transaction.aggregate({ where: { businessId, createdAt: curWin, type: 'SALE' }, _sum: { amount: true } }),
-      prisma.transaction.aggregate({ where: { businessId, createdAt: prevWin, type: 'SALE' }, _sum: { amount: true } }),
+      netRevenue(businessId, curWin),
+      netRevenue(businessId, prevWin),
       prisma.service.count({ where: { businessId, isActive: true, deletedAt: null } }),
       // Los productos dados de baja (deletedAt) no cuentan como catálogo.
       prisma.product.count({ where: { businessId, deletedAt: null } }),
@@ -83,8 +84,6 @@ router.get(
       prisma.booking.count({ where: { businessId, status: 'NO_SHOW', date: bookPrevWin } }),
     ]);
 
-    const currentRevenue = Number(monthRevenue._sum.amount || 0);
-    const prevRevenue = Number(lastMonthRevenue._sum.amount || 0);
     const revenueChange = prevRevenue > 0 ? ((currentRevenue - prevRevenue) / prevRevenue * 100).toFixed(1) : '0';
     const bookingChange = lastMonthBookings > 0 ? ((monthBookings - lastMonthBookings) / lastMonthBookings * 100).toFixed(1) : '0';
     const noShowRate = monthBookings > 0 ? ((noShows / monthBookings) * 100).toFixed(1) : '0';
@@ -136,9 +135,9 @@ router.get(
           GROUP BY 1`,
         prisma.$queryRaw<{ day: string; total: Prisma.Decimal | number | string | null }[]>`
           SELECT to_char(("createdAt" AT TIME ZONE 'UTC') AT TIME ZONE ${ANALYTICS_TZ}, 'YYYY-MM-DD') AS day,
-                 COALESCE(SUM("amount"), 0) AS total
+                 COALESCE(SUM(CASE WHEN "type" = 'REFUND'::"TransactionType" THEN -"amount" ELSE "amount" END), 0) AS total
           FROM "transactions"
-          WHERE "businessId" = ${businessId} AND "type" = 'SALE'::"TransactionType"
+          WHERE "businessId" = ${businessId}
             AND "createdAt" >= ${range.since} AND "createdAt" < ${range.until}
           GROUP BY 1`,
       ]);
@@ -176,21 +175,15 @@ router.get(
           prisma.booking.count({ where: { businessId, date: { gte: start, lt: end } } })
         )
       ),
-      Promise.all(
-        ranges.map(({ start, end }) =>
-          prisma.transaction.aggregate({
-            where: { businessId, createdAt: { gte: start, lt: end }, type: 'SALE' },
-            _sum: { amount: true },
-          })
-        )
-      ),
+      // Ingreso neto del día (ventas + parciales - reembolsos), igual que la serie con rango.
+      Promise.all(ranges.map(({ start, end }) => netRevenue(businessId, { gte: start, lt: end }))),
     ]);
 
     const days = ranges.map(({ start }, idx) => ({
       date: start.toISOString().split('T')[0],
       day: start.toLocaleDateString('es-AR', { weekday: 'short' }),
       bookings: bookingsByDay[idx],
-      revenue: revenueByDay[idx]._sum.amount || 0,
+      revenue: revenueByDay[idx],
     }));
 
     cache.set(key, days, STATS_TTL_MS);

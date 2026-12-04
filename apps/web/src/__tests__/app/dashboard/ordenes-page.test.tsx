@@ -67,6 +67,42 @@ describe('OrdenesPage', () => {
     await waitFor(() => expect(updateOrderStatus).toHaveBeenCalledWith('ord_abcdefgh12345678', 'CANCELLED'));
   });
 
+  it('la confirmación avisa que repone stock y registra el reembolso en caja, pero no devuelve el dinero', async () => {
+    await openDetail();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog.textContent).toMatch(/repone el stock/);
+    expect(dialog.textContent).toMatch(/registra el reembolso del cobro en caja/);
+    expect(dialog.textContent).toMatch(/NO le devuelve el dinero al cliente automáticamente/);
+  });
+
+  it('tras cancelar informa el stock repuesto y el reembolso registrado', async () => {
+    updateOrderStatus.mockResolvedValue({
+      ...order('ord_abcdefgh12345678', 'CANCELLED'),
+      cancellation: { stockRecorded: true, refundedAmount: 1500 },
+    });
+    await openDetail();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sí, cancelar orden' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith({
+      type: 'success',
+      message: 'Orden cancelada: se repuso el stock y se registró en caja un reembolso de $1.500.',
+    }));
+  });
+
+  it('una orden vieja sin registro de stock avisa que el stock no se tocó', async () => {
+    updateOrderStatus.mockResolvedValue({
+      ...order('ord_abcdefgh12345678', 'CANCELLED'),
+      cancellation: { stockRecorded: false, refundedAmount: 0 },
+    });
+    await openDetail();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Sí, cancelar orden' }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringMatching(/el stock no se tocó.*no había cobro registrado/),
+    })));
+  });
+
   it('volver en el diálogo no cancela nada', async () => {
     await openDetail();
     fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));

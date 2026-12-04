@@ -280,7 +280,8 @@ router.get(
       [
         t.createdAt.toISOString().split('T')[0],
         t.type,
-        t.amount.toString(),
+        // Un reembolso es salida de dinero: va en negativo, así sumar la columna da el neto.
+        t.type === 'REFUND' ? `-${t.amount.toString()}` : t.amount.toString(),
         t.paymentMethod,
         csvCell(t.reference),
         csvCell(t.notes),

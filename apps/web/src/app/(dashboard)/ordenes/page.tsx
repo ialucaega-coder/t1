@@ -25,6 +25,17 @@ function errMsg(err: unknown, fallback: string) {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
+/** Resumen de lo que hizo el server al cancelar (stock repuesto y reembolso asentado en caja). */
+function cancelSummary(order: Order): string {
+  const c = order.cancellation;
+  if (!c) return 'Orden cancelada correctamente';
+  const parts = [c.stockRecorded ? 'se repuso el stock' : 'el stock no se tocó (orden anterior al registro de stock: ajustalo a mano si corresponde)'];
+  parts.push(c.refundedAmount > 0
+    ? `se registró en caja un reembolso de $${c.refundedAmount.toLocaleString('es-AR')}`
+    : 'no había cobro registrado para reembolsar');
+  return `Orden cancelada: ${parts.join(' y ')}.`;
+}
+
 const STATUS_CONFIG: Record<string, { label: string; color: string; next?: string; nextLabel?: string }> = {
   PENDING: { label: 'Pendiente', color: 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20', next: 'CONFIRMED', nextLabel: 'Confirmar' },
   CONFIRMED: { label: 'Confirmada', color: 'bg-blue-500/10 text-blue-400 border-blue-500/20', next: 'PREPARING', nextLabel: 'Preparar' },
@@ -98,10 +109,10 @@ export default function OrdenesPage() {
   async function handleCancel(order: Order) {
     setUpdatingStatus(true);
     try {
-      const updated = await ordersApi.updateOrderStatus(order.id, 'CANCELLED');
+      const { cancellation, ...updated } = await ordersApi.updateOrderStatus(order.id, 'CANCELLED');
       setOrders((prev) => prev.map((o) => (o.id === order.id ? updated : o)));
       if (selected?.id === order.id) setSelected(updated);
-      toast({ type: 'success', message: 'Orden cancelada correctamente' });
+      toast({ type: 'success', message: cancelSummary({ ...updated, cancellation }) });
     } catch (err) {
       toast({ type: 'error', message: errMsg(err, 'Error al cancelar la orden') });
     } finally {
@@ -120,7 +131,7 @@ export default function OrdenesPage() {
         onClose={() => setCancelTarget(null)}
         onConfirm={() => { if (cancelTarget) { handleCancel(cancelTarget); } setCancelTarget(null); }}
         title="Cancelar orden"
-        message={`¿Cancelar la orden ${cancelTarget ? 'ORD-' + cancelTarget.id.slice(-8).toUpperCase() : ''}? Se le avisa al cliente y no se puede reabrir. Esto no devuelve el stock ni el cobro: hacelo aparte si corresponde.`}
+        message={`¿Cancelar la orden ${cancelTarget ? 'ORD-' + cancelTarget.id.slice(-8).toUpperCase() : ''}? Se le avisa al cliente y no se puede reabrir. Se repone el stock de los productos y se registra el reembolso del cobro en caja. Ojo: NO le devuelve el dinero al cliente automáticamente; la devolución (efectivo, tarjeta, transferencia o QR) la tenés que hacer vos aparte.`}
         confirmLabel="Sí, cancelar orden"
         cancelLabel="Volver"
         variant="danger"

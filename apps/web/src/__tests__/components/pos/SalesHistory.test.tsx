@@ -16,6 +16,20 @@ beforeEach(() => {
 });
 
 describe('components/pos/SalesHistory', () => {
+  it('un reembolso se muestra en negativo y resta del total facturado', async () => {
+    get.mockResolvedValue({
+      data: [
+        { id: '1', amount: 1000, type: 'SALE', paymentMethod: 'CASH', reference: 'ORD-A', notes: null, createdAt: '2026-11-01T12:00:00Z' },
+        { id: '2', amount: 400, type: 'REFUND', paymentMethod: 'CASH', reference: 'ORD-A', notes: null, createdAt: '2026-11-01T13:00:00Z' },
+      ],
+      totalPages: 1,
+    });
+    render(<SalesHistory />);
+
+    expect(await screen.findByText('-$400')).toBeInTheDocument();
+    expect(screen.getByText('Total facturado').nextElementSibling?.textContent).toBe('$600');
+  });
+
   it('filtra por método usando el query param paymentMethod (no type)', async () => {
     render(<SalesHistory />);
     await waitFor(() => expect(get).toHaveBeenCalled());

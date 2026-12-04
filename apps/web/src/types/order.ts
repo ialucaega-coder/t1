@@ -8,6 +8,8 @@ export interface Order {
   createdAt: string;
   client: { id: string; name: string; phone?: string };
   items: { id: string; quantity: number; price: number; product: { name: string } }[];
+  /** Solo en la respuesta de una cancelación: qué se repuso y cuánto se asentó como reembolso. */
+  cancellation?: { stockRecorded: boolean; refundedAmount: number };
 }
 
 export interface CreateOrderData {

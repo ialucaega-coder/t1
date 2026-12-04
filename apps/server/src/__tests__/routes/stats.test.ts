@@ -16,7 +16,7 @@ vi.mock('../../lib/prisma', () => ({
   prisma: {
     booking: { count: vi.fn(), groupBy: vi.fn() },
     user: { count: vi.fn() },
-    transaction: { aggregate: vi.fn() },
+    transaction: { groupBy: vi.fn() },
     service: { count: vi.fn(), findMany: vi.fn() },
     product: { count: vi.fn() },
     conversation: { count: vi.fn() },
@@ -76,7 +76,7 @@ describe('routes/stats', () => {
     mock(prisma.conversation.count).mockResolvedValue(0);
     mock(prisma.message.count).mockResolvedValue(0);
     mock(prisma.bot.count).mockResolvedValue(0);
-    mock(prisma.transaction.aggregate).mockResolvedValue({ _sum: { amount: 0 } });
+    mock(prisma.transaction.groupBy).mockResolvedValue([{ type: 'SALE', _sum: { amount: 0 } }]);
     mock(prisma.subscription.findUnique).mockResolvedValue(null);
     mock(prisma.notification.findMany).mockResolvedValue([]);
     mock(prisma.booking.groupBy).mockResolvedValue([]);
@@ -87,7 +87,7 @@ describe('routes/stats', () => {
     it('los conteos de servicios activos y productos excluyen los dados de baja', async () => {
       mock(prisma.booking.count).mockResolvedValue(0);
       mock(prisma.user.count).mockResolvedValue(0);
-      mock(prisma.transaction.aggregate).mockResolvedValue({ _sum: { amount: 0 } });
+      mock(prisma.transaction.groupBy).mockResolvedValue([{ type: 'SALE', _sum: { amount: 0 } }]);
       mock(prisma.service.count).mockResolvedValue(0);
       mock(prisma.product.count).mockResolvedValue(0);
 
@@ -102,7 +102,7 @@ describe('routes/stats', () => {
     it('devuelve las metricas del negocio scopeadas por businessId', async () => {
       mock(prisma.booking.count).mockResolvedValue(4);
       mock(prisma.user.count).mockResolvedValue(10);
-      mock(prisma.transaction.aggregate).mockResolvedValue({ _sum: { amount: 5000 } });
+      mock(prisma.transaction.groupBy).mockResolvedValue([{ type: 'SALE', _sum: { amount: 5000 } }]);
       mock(prisma.service.count).mockResolvedValue(3);
       mock(prisma.product.count).mockResolvedValue(7);
 
@@ -121,9 +121,23 @@ describe('routes/stats', () => {
       expect(prisma.booking.count).toHaveBeenCalledWith(
         expect.objectContaining({ where: expect.objectContaining({ businessId: 'biz_1' }) })
       );
-      expect(prisma.transaction.aggregate).toHaveBeenCalledWith(
+      expect(prisma.transaction.groupBy).toHaveBeenCalledWith(
         expect.objectContaining({ where: expect.objectContaining({ businessId: 'biz_1' }) })
       );
+    });
+
+    it('los ingresos son netos: los reembolsos (pedidos cancelados) restan', async () => {
+      mock(prisma.transaction.groupBy).mockResolvedValue([
+        { type: 'SALE', _sum: { amount: 5000 } },
+        { type: 'PARTIAL', _sum: { amount: 500 } },
+        { type: 'REFUND', _sum: { amount: 1500.1 } },
+      ]);
+
+      const res = await request(app).get('/api/stats/overview');
+
+      expect(res.body.revenue).toBe(3999.9);
+      // Sin filtrar por tipo: el reembolso tiene que entrar al cálculo.
+      expect(mock(prisma.transaction.groupBy).mock.calls[0][0].where.type).toBeUndefined();
     });
 
     it('devuelve 500 si Prisma falla', async () => {
@@ -138,7 +152,7 @@ describe('routes/stats', () => {
   describe('GET /api/stats/weekly', () => {
     it('devuelve una serie de 7 dias con reservas y facturacion', async () => {
       mock(prisma.booking.count).mockResolvedValue(2);
-      mock(prisma.transaction.aggregate).mockResolvedValue({ _sum: { amount: 1200 } });
+      mock(prisma.transaction.groupBy).mockResolvedValue([{ type: 'SALE', _sum: { amount: 1200 } }]);
 
       const res = await request(app).get('/api/stats/weekly');
 
@@ -156,7 +170,7 @@ describe('routes/stats', () => {
       // Valores distintos por día: detecta si los índices se cruzan/desordenan.
       for (const n of [1, 2, 3, 4, 5, 6, 7]) mock(prisma.booking.count).mockResolvedValueOnce(n);
       for (const r of [100, 200, 300, 400, 500, 600, 700]) {
-        mock(prisma.transaction.aggregate).mockResolvedValueOnce({ _sum: { amount: r } });
+        mock(prisma.transaction.groupBy).mockResolvedValueOnce([{ type: 'SALE', _sum: { amount: r } }]);
       }
 
       const res = await request(app).get('/api/stats/weekly');
@@ -173,7 +187,7 @@ describe('routes/stats', () => {
 
     it('revenue cae a 0 cuando no hay facturación (_sum.amount null)', async () => {
       mock(prisma.booking.count).mockResolvedValue(0);
-      mock(prisma.transaction.aggregate).mockResolvedValue({ _sum: { amount: null } });
+      mock(prisma.transaction.groupBy).mockResolvedValue([{ type: 'SALE', _sum: { amount: null } }]);
 
       const res = await request(app).get('/api/stats/weekly');
       expect(res.body[0].revenue).toBe(0);

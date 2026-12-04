@@ -12,7 +12,7 @@ vi.mock('../../lib/prisma', () => ({
   prisma: {
     booking: { count: vi.fn(), groupBy: vi.fn() },
     user: { count: vi.fn() },
-    transaction: { aggregate: vi.fn() },
+    transaction: { groupBy: vi.fn() },
     service: { count: vi.fn(), findMany: vi.fn() },
     product: { count: vi.fn() },
     $queryRaw: vi.fn(),
@@ -59,7 +59,7 @@ describe('routes/stats — rango de fechas', () => {
     mock(prisma.service.count).mockResolvedValue(0);
     mock(prisma.service.findMany).mockResolvedValue([]);
     mock(prisma.product.count).mockResolvedValue(0);
-    mock(prisma.transaction.aggregate).mockResolvedValue({ _sum: { amount: 0 } });
+    mock(prisma.transaction.groupBy).mockResolvedValue([{ type: 'SALE', _sum: { amount: 0 } }]);
     mock(prisma.$queryRaw).mockResolvedValue([]);
   });
   afterEach(() => vi.useRealTimers());
@@ -100,6 +100,14 @@ describe('routes/stats — rango de fechas', () => {
     expect(prisma.booking.count).not.toHaveBeenCalled();
   });
 
+  it('/weekly con rango: los ingresos por día restan los reembolsos', async () => {
+    await request(app).get('/api/stats/weekly?from=2026-10-20&to=2026-10-22');
+
+    const revenueSql = (mock(prisma.$queryRaw).mock.calls[1][0] as string[]).join(' ');
+    expect(revenueSql).toMatch(/WHEN "type" = 'REFUND'::"TransactionType" THEN -"amount"/);
+    expect(revenueSql).not.toContain(`"type" = 'SALE'`);
+  });
+
   it('/weekly?days=30 usa etiquetas dd/mm (el día de la semana se repetiría)', async () => {
     const res = await request(app).get('/api/stats/weekly?days=30');
 
@@ -121,7 +129,7 @@ describe('routes/stats — rango de fechas', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.range).toEqual({ from: '2026-10-10', to: '2026-10-19', days: 10, custom: true });
-    const wins = mock(prisma.transaction.aggregate).mock.calls.map(([a]) => a.where);
+    const wins = mock(prisma.transaction.groupBy).mock.calls.map(([a]) => a.where);
     for (const w of wins) expect(w.businessId).toBe('biz_1');
     const cur = wins.find((w: { createdAt: { gte: Date } }) => w.createdAt.gte.toISOString() === '2026-10-10T03:00:00.000Z');
     expect(cur.createdAt.lt.toISOString()).toBe('2026-10-20T03:00:00.000Z');
@@ -150,7 +158,7 @@ describe('routes/stats — rango de fechas', () => {
       const prev = bookingWheres.find((d: { gte: Date }) => d?.gte?.toISOString() === '2026-09-30T00:00:00.000Z');
       expect(prev.lt.toISOString()).toBe('2026-10-10T00:00:00.000Z');
       // lo que corta por createdAt (transacciones) no cambia
-      const txWins = mock(prisma.transaction.aggregate).mock.calls.map(([a]) => a.where.createdAt.gte.toISOString());
+      const txWins = mock(prisma.transaction.groupBy).mock.calls.map(([a]) => a.where.createdAt.gte.toISOString());
       expect(txWins).toContain('2026-10-10T03:00:00.000Z');
     });
 

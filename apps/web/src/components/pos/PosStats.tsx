@@ -71,8 +71,10 @@ export function PosStats() {
       const hourBuckets: Record<number, { sales: number; count: number }> = {};
       const clients = new Set<string>();
 
+      // Un reembolso (p. ej. de una orden cancelada) es salida de dinero: resta.
+      const signed = (t: TransactionRecord) => (t.type === 'REFUND' ? -1 : 1) * Math.abs(Number(t.amount));
       for (const t of txs) {
-        const amt = Number(t.amount);
+        const amt = signed(t);
         const method = t.paymentMethod || 'OTHER';
         if (!byMethod[method]) byMethod[method] = { count: 0, total: 0 };
         byMethod[method].count++;
@@ -82,7 +84,7 @@ export function PosStats() {
         const hour = argentinaHour(t.createdAt);
         if (!hourBuckets[hour]) hourBuckets[hour] = { sales: 0, count: 0 };
         hourBuckets[hour].sales += amt;
-        hourBuckets[hour].count++;
+        if (t.type !== 'REFUND') hourBuckets[hour].count++;
 
         if (t.notes) {
           const match = t.notes.match(/Cliente:\s*(.+)/);
@@ -95,12 +97,15 @@ export function PosStats() {
         hourly.push({ hour: h, ...(hourBuckets[h] || { sales: 0, count: 0 }) });
       }
 
-      const totalSales = txs.reduce((s: number, t: TransactionRecord) => s + Number(t.amount), 0);
+      const totalSales = txs.reduce((s: number, t: TransactionRecord) => s + signed(t), 0);
+      // Ticket promedio sobre los cobros (sin reembolsos).
+      const charges = txs.filter((t) => t.type !== 'REFUND');
+      const grossSales = charges.reduce((s, t) => s + signed(t), 0);
 
       setStats({
         totalSales,
-        transactionCount: txs.length,
-        averageTicket: txs.length > 0 ? totalSales / txs.length : 0,
+        transactionCount: charges.length,
+        averageTicket: charges.length > 0 ? grossSales / charges.length : 0,
         uniqueClients: clients.size,
         byMethod,
         hourly,

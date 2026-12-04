@@ -348,4 +348,15 @@ describe('routes/transactions — GET /export/csv (inyección de fórmulas)', ()
     expect(csv).toContain('"Factura 123"');
     expect(csv).not.toMatch(/,"[=+@-]/);
   });
+
+  it('exporta los reembolsos en negativo (sumar la columna Monto da el neto)', async () => {
+    mock(prisma.transaction.findMany).mockResolvedValue([
+      row('ORD-AAAA1111', null),
+      { ...row('ORD-AAAA1111', 'Reembolso'), type: 'REFUND', amount: 100 },
+    ]);
+
+    const lines = (await request(app).get('/api/transactions/export/csv')).text.trim().split('\n').slice(1);
+    expect(lines[0].split(',').slice(1, 3)).toEqual(['SALE', '100']);
+    expect(lines[1].split(',').slice(1, 3)).toEqual(['REFUND', '-100']);
+  });
 });

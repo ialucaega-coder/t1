@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { Prisma } from '@prisma/client';
 import { requireAuth, requireStaff } from '../middleware/auth';
 import { validate } from '../middleware/validate';
+import { requireCapability } from '../middleware/capability';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { prisma } from '../lib/prisma';
 import {
@@ -10,7 +11,9 @@ import {
   updateOrderNotesSchema,
   listOrdersQuerySchema,
   canTransitionOrder,
+  orderStockRecordSchema,
   CreateOrderInput,
+  OrderStockRecord,
   UpdateOrderStatusInput,
   UpdateOrderNotesInput,
 } from '../validators/orders';
@@ -33,6 +36,133 @@ const router = Router();
 const CLIENT_SELECT = { id: true, name: true, phone: true, email: true } as const;
 const ORDER_INCLUDE = { items: { include: { product: true } }, client: { select: CLIENT_SELECT } } as const;
 
+/** Código visible del pedido; también es la `reference` de su venta y su reembolso. */
+const orderCode = (orderId: string) => `ORD-${orderId.slice(-8).toUpperCase()}`;
+
+/**
+ * Scope (Connection.type) de las filas ocultas que anotan cuánto stock descontó
+ * cada pedido, para reponer exactamente eso al cancelarlo (sin cambios de schema).
+ */
+const ORDER_STOCK_TYPE = 'ORDER_STOCK';
+
+/** Anota, en la misma transacción del alta, lo que descontó el pedido. */
+async function recordOrderStock(tx: Prisma.TransactionClient, businessId: string, record: OrderStockRecord) {
+  await tx.connection.create({
+    data: {
+      name: 'Stock de pedido',
+      type: ORDER_STOCK_TYPE,
+      icon: 'Package',
+      isActive: false,
+      config: record as Prisma.InputJsonObject,
+      businessId,
+    },
+  });
+}
+
+/**
+ * Repone el stock anotado en el alta. Devuelve `false` si el pedido no tiene
+ * registro (creado antes de esta función): ahí no se toca el stock, porque no se
+ * puede saber con certeza qué se descontó y sumar de más crearía existencias que
+ * no existen.
+ *
+ * Productos que al venderse estaban "sin control" (stock <= 0): el alta igual les
+ * restó la cantidad (quedan en negativo), así que se les devuelve sin pasar de 0.
+ * Si desde entonces el stock se recontó (0 o positivo) no se les suma nada.
+ */
+async function restoreOrderStock(tx: Prisma.TransactionClient, businessId: string, orderId: string) {
+  const row = await tx.connection.findFirst({
+    where: { businessId, type: ORDER_STOCK_TYPE, config: { path: ['orderId'], equals: orderId } },
+    select: { config: true },
+  });
+  const record = orderStockRecordSchema.safeParse(row?.config);
+  if (!record.success) return false;
+
+  // Mismo orden estable (productId) que el alta: evita deadlocks entre ambas.
+  const moves = [...record.data.items].sort((a, b) => (a.productId < b.productId ? -1 : a.productId > b.productId ? 1 : 0));
+  for (const { productId, quantity, tracked } of moves) {
+    const product = { id: productId, businessId };
+    if (tracked) {
+      await tx.product.updateMany({ where: product, data: { stock: { increment: quantity } } });
+      continue;
+    }
+    const full = await tx.product.updateMany({
+      where: { ...product, stock: { lte: -quantity } },
+      data: { stock: { increment: quantity } },
+    });
+    if (full.count === 0) {
+      await tx.product.updateMany({ where: { ...product, stock: { lt: 0 } }, data: { stock: 0 } });
+    }
+  }
+  return true;
+}
+
+/**
+ * Registra el REFUND de lo que el pedido tenga cobrado y todavía no reembolsado,
+ * con el mismo método de pago de la venta. Sin venta no crea nada. Es solo el
+ * asiento en caja: no devuelve dinero por ningún medio de pago.
+ */
+async function refundOrderSale(tx: Prisma.TransactionClient, businessId: string, orderId: string) {
+  const movements = await tx.transaction.findMany({
+    where: { businessId, orderId },
+    select: { amount: true, type: true, paymentMethod: true },
+  });
+  const pendingCents = new Map<(typeof movements)[number]['paymentMethod'], number>();
+  for (const m of movements) {
+    const cents = Math.round(Number(m.amount) * 100) * (m.type === 'REFUND' ? -1 : 1);
+    pendingCents.set(m.paymentMethod, (pendingCents.get(m.paymentMethod) ?? 0) + cents);
+  }
+
+  let totalCents = 0;
+  for (const [paymentMethod, cents] of pendingCents) {
+    if (cents <= 0) continue;
+    await tx.transaction.create({
+      data: {
+        amount: cents / 100,
+        type: 'REFUND',
+        paymentMethod,
+        reference: orderCode(orderId),
+        notes: `Reembolso por cancelación de la orden ${orderCode(orderId)}`,
+        businessId,
+        orderId,
+      },
+    });
+    totalCents += cents;
+  }
+  return totalCents / 100;
+}
+
+/**
+ * Cancela el pedido, repone stock y asienta el reembolso en UNA transacción. El
+ * advisory lock por pedido serializa cancelaciones concurrentes: la segunda ve el
+ * pedido ya CANCELLED y devuelve `null` sin reponer ni reembolsar otra vez.
+ */
+async function cancelOrder(businessId: string, orderId: string) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`order-cancel:${businessId}:${orderId}`}, 0))`;
+
+    const fresh = await tx.order.findFirst({ where: { id: orderId, businessId }, select: { status: true } });
+    if (!fresh) throw new AppError(404, 'Pedido no encontrado');
+    if (fresh.status === 'CANCELLED') return null;
+    if (!canTransitionOrder(fresh.status, 'CANCELLED')) {
+      throw new AppError(409, `No se puede pasar un pedido de ${fresh.status} a CANCELLED`);
+    }
+
+    // Condicional al estado leído (y bloquea la fila): un avance concurrente, que
+    // no toma el advisory lock, no puede quedar pisado.
+    const updated = await tx.order.updateMany({
+      where: { id: orderId, businessId, status: fresh.status },
+      data: { status: 'CANCELLED' },
+    });
+    if (updated.count !== 1) {
+      throw new AppError(409, 'El estado del pedido cambió mientras lo editabas. Recargá e intentá de nuevo.');
+    }
+
+    const stockRecorded = await restoreOrderStock(tx, businessId, orderId);
+    const refundedAmount = await refundOrderSale(tx, businessId, orderId);
+    return { stockRecorded, refundedAmount };
+  });
+}
+
 /**
  * Una Idempotency-Key repetida con un contenido DISTINTO no es un reintento sino
  * una clave reutilizada por error: devolver el pedido anterior en silencio haría
@@ -52,7 +182,10 @@ async function assertSameOrderPayload(
     items.map((i) => `${i.productId}:${i.quantity}`).sort().join('|');
   let same = key(prior.items ?? []) === key(data.items) && prior.clientId === (data.clientId || userId);
   if (same) {
-    const sale = await db.transaction.findFirst({ where: { orderId: prior.id, businessId }, select: { paymentMethod: true } });
+    const sale = await db.transaction.findFirst({
+      where: { orderId: prior.id, businessId, type: 'SALE' },
+      select: { paymentMethod: true },
+    });
     if (sale && sale.paymentMethod !== data.paymentMethod) same = false;
   }
   if (!same) {
@@ -75,6 +208,7 @@ router.get(
   '/',
   requireAuth,
   requireStaff,
+  requireCapability('catalog'),
   asyncHandler(async (req, res) => {
     const { page, pageSize } = req.query;
     const { status, search } = listOrdersQuerySchema.parse({
@@ -140,9 +274,12 @@ router.get(
   })
 );
 
+// Alta: registra una venta y descuenta stock, así que es solo del equipo.
 router.post(
   '/',
   requireAuth,
+  requireStaff,
+  requireCapability('catalog'),
   validate(createOrderSchema),
   asyncHandler(async (req, res) => {
     const data = req.body as CreateOrderInput;
@@ -238,7 +375,7 @@ router.post(
           amount: totalPrice,
           type: 'SALE',
           paymentMethod: data.paymentMethod,
-          reference: `ORD-${newOrder.id.slice(-8).toUpperCase()}`,
+          reference: orderCode(newOrder.id),
           businessId,
           orderId: newOrder.id,
         },
@@ -270,6 +407,20 @@ router.post(
         }
       }
 
+      // Anota lo descontado para poder reponerlo al cancelar. Las filas siguen
+      // bloqueadas por esta transacción: stock previo = actual + cantidad.
+      const after = await tx.product.findMany({
+        where: { id: { in: itemsByProduct.map((i) => i.productId) }, businessId },
+        select: { id: true, stock: true },
+      });
+      await recordOrderStock(tx, businessId, {
+        orderId: newOrder.id,
+        items: itemsByProduct.map(({ productId, quantity }) => {
+          const stock = after.find((p) => p.id === productId)?.stock;
+          return { productId, quantity, tracked: stock !== undefined && stock + quantity > 0 };
+        }),
+      });
+
       // Registra la clave para deduplicar futuros reintentos.
       if (idempotencyKey) {
         await recordIdempotentKey(tx, businessId, IDEMP_TYPE_ORDER, idempotencyKey, newOrder.id);
@@ -291,6 +442,7 @@ router.patch(
   '/:id/status',
   requireAuth,
   requireStaff,
+  requireCapability('catalog'),
   validate(updateOrderStatusSchema),
   asyncHandler(async (req, res) => {
     const { status } = req.body as UpdateOrderStatusInput;
@@ -314,14 +466,21 @@ router.patch(
       throw new AppError(409, `No se puede pasar un pedido de ${current.status} a ${status}`);
     }
 
-    // Update condicional al estado leído: si otra request lo cambió en el medio,
-    // no pisamos (evita reabrir/saltar por carrera).
-    const updated = await prisma.order.updateMany({
-      where: { id, businessId, status: current.status },
-      data: { status },
-    });
-    if (updated.count !== 1) {
-      throw new AppError(409, 'El estado del pedido cambió mientras lo editabas. Recargá e intentá de nuevo.');
+    let cancellation: Awaited<ReturnType<typeof cancelOrder>> = null;
+    if (status === 'CANCELLED') {
+      cancellation = await cancelOrder(businessId, id);
+      // Otra request lo canceló primero: sin efectos ni aviso repetido.
+      if (!cancellation) return res.json(await prisma.order.findFirstOrThrow({ where: { id, businessId }, include }));
+    } else {
+      // Update condicional al estado leído: si otra request lo cambió en el medio,
+      // no pisamos (evita reabrir/saltar por carrera).
+      const updated = await prisma.order.updateMany({
+        where: { id, businessId, status: current.status },
+        data: { status },
+      });
+      if (updated.count !== 1) {
+        throw new AppError(409, 'El estado del pedido cambió mientras lo editabas. Recargá e intentá de nuevo.');
+      }
     }
 
     const order = await prisma.order.findFirstOrThrow({ where: { id, businessId }, include });
@@ -330,7 +489,8 @@ router.patch(
     // (jobId por pedido + estado: un doble PATCH al mismo estado avisa una sola vez).
     void queueNotification({ event: 'order-status', id: order.id, businessId, status: order.status });
 
-    res.json(order);
+    // `cancellation` le dice al panel si se repuso stock y cuánto se asentó como reembolso.
+    res.json(cancellation ? { ...order, cancellation } : order);
   })
 );
 
@@ -340,6 +500,7 @@ router.patch(
   '/:id/notes',
   requireAuth,
   requireStaff,
+  requireCapability('catalog'),
   validate(updateOrderNotesSchema),
   asyncHandler(async (req, res) => {
     const { notes } = req.body as UpdateOrderNotesInput;

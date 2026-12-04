@@ -91,6 +91,22 @@ describe('components/pos/PosStats', () => {
     expect(screen.getByText('$500')).toBeInTheDocument();
   });
 
+  it('un reembolso (orden cancelada) resta del total y no cuenta como transacción de venta', async () => {
+    get.mockResolvedValue({
+      data: [
+        tx({ id: '1', amount: 1000, paymentMethod: 'CASH' }),
+        tx({ id: '2', amount: 1000, paymentMethod: 'CARD' }),
+        tx({ id: '3', amount: 1000, paymentMethod: 'CARD', type: 'REFUND' }),
+      ],
+    });
+    render(<PosStats />);
+    await waitFor(() => expect(screen.getByText('Total ventas')).toBeInTheDocument());
+
+    expect(kpi('Total ventas')).toBe('$1.000');
+    expect(kpi('Transacciones')).toBe('2');
+    expect(kpi('Ticket promedio')).toBe('$1.000');
+  });
+
   it('muestra el estado de carga y luego el vacío cuando la API falla', async () => {
     get.mockRejectedValue(new Error('boom'));
     render(<PosStats />);

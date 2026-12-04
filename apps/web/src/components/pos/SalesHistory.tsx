@@ -63,7 +63,9 @@ export function SalesHistory() {
     (t.reference || '').toLowerCase().includes(search.toLowerCase())
   );
 
-  const totalSales = filtered.reduce((s, t) => s + Number(t.amount), 0);
+  // Un reembolso (p. ej. de una orden cancelada) resta del total.
+  const signedAmount = (t: Transaction) => (t.type === 'REFUND' ? -1 : 1) * Math.abs(Number(t.amount));
+  const totalSales = filtered.reduce((s, t) => s + signedAmount(t), 0);
 
   return (
     <div className="space-y-4">
@@ -134,7 +136,7 @@ export function SalesHistory() {
                 const method = METHOD_LABELS[t.paymentMethod] || t.paymentMethod;
                 const client = (t.notes?.replace('Cliente: ', '') || '').replace(/,/g, ' ');
                 const ref = (t.reference || '').replace(/,/g, ' ');
-                return `${date},${time},${method},${client},${ref},${Number(t.amount)}`;
+                return `${date},${time},${method},${client},${ref},${signedAmount(t)}`;
               }).join('\n');
               const blob = new Blob(['﻿' + header + rows], { type: 'text/csv;charset=utf-8;' });
               const url = URL.createObjectURL(blob);
@@ -184,7 +186,9 @@ export function SalesHistory() {
                     </td>
                     <td className="py-2.5 px-3 text-slate-300 text-xs">{t.notes?.replace('Cliente: ', '') || '—'}</td>
                     <td className="py-2.5 px-3 text-slate-500 text-xs font-mono">{t.reference || '—'}</td>
-                    <td className="py-2.5 px-3 text-right text-white font-mono font-medium">${Number(t.amount).toLocaleString('es-AR')}</td>
+                    <td className={`py-2.5 px-3 text-right font-mono font-medium ${t.type === 'REFUND' ? 'text-red-400' : 'text-white'}`}>
+                      {t.type === 'REFUND' ? '-' : ''}${Math.abs(Number(t.amount)).toLocaleString('es-AR')}
+                    </td>
                   </tr>
                 );
               })

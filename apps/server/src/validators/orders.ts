@@ -11,9 +11,10 @@ export type OrderStatusValue = z.infer<typeof orderStatusEnum>;
  *  - Hacia adelante: de cualquier estado del flujo a uno POSTERIOR (se permite
  *    saltear pasos, p. ej. PENDING -> DELIVERED en una venta de mostrador).
  *  - A CANCELLED: desde cualquier estado NO final (PENDING, CONFIRMED, PREPARING, READY).
+ *    Cancelar repone el stock descontado y asienta el reembolso de la venta.
  *  - Nunca hacia atrás (p. ej. READY -> PREPARING) ni desde un estado final: un
- *    pedido ENTREGADO no se cancela (requeriría devolución de stock y dinero, que
- *    es un movimiento aparte) y uno CANCELADO no se reabre.
+ *    pedido ENTREGADO no se cancela (una devolución posterior a la entrega es un
+ *    movimiento aparte) y uno CANCELADO no se reabre.
  *  - Repetir el estado actual no es una transición (se responde sin cambios).
  */
 export const ORDER_FLOW = ['PENDING', 'CONFIRMED', 'PREPARING', 'READY', 'DELIVERED'] as const;
@@ -58,6 +59,22 @@ export const listOrdersQuerySchema = z.object({
   search: z.string().trim().max(100).optional(),
 });
 
+/**
+ * Stock descontado por un pedido (Connection.config oculto, escrito en el alta).
+ * `tracked`: el producto tenía stock > 0 al venderse (false = "sin control").
+ */
+export const orderStockRecordSchema = z.object({
+  orderId: z.string(),
+  items: z.array(
+    z.object({
+      productId: z.string().min(1),
+      quantity: z.number().int().positive(),
+      tracked: z.boolean(),
+    })
+  ),
+});
+
+export type OrderStockRecord = z.infer<typeof orderStockRecordSchema>;
 export type CreateOrderInput = z.infer<typeof createOrderSchema>;
 export type UpdateOrderStatusInput = z.infer<typeof updateOrderStatusSchema>;
 export type UpdateOrderNotesInput = z.infer<typeof updateOrderNotesSchema>;
