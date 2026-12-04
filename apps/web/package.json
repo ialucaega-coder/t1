@@ -13,7 +13,7 @@
     "test:e2e:ui": "playwright test --ui"
   },
   "dependencies": {
-    "@prisma/client": "^6.0.0",
+    "@prisma/client": "^7.10.1",
     "@sentry/nextjs": "^11.4.0",
     "clsx": "^2.1.0",
     "date-fns": "^4.1.0",
