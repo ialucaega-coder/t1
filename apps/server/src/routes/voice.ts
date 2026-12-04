@@ -256,11 +256,16 @@ router.post(
         ...(identifiable ? { contactPhone: from } : callSid ? { subscriberId: `voice-call:${callSid}` } : {}),
         systemPromptExtra: cfg.persona,
       });
-      // Con un humano a cargo el aviso se throttlea (puede venir vacío): en una
-      // llamada siempre hay que decirle algo al que habla antes de cortar.
-      responseText = result.text || (result.botPaused ? 'Una persona del equipo te va a atender en breve.' : result.text);
-      // Si un humano tomó la conversación, avisamos y cortamos igual que una derivación.
-      escalate = result.botPaused === true || result.actions.some((a) => a.type === 'escalateToHuman');
+      // Respuesta descartada (la conversación se cerró en el medio): nadie la va a
+      // atender, así que no se promete eso; se repregunta y la llamada sigue.
+      if (!result.discarded) {
+        // Con un humano a cargo el aviso se throttlea (puede venir vacío): en una
+        // llamada siempre hay que decirle algo al que habla antes de cortar.
+        responseText = result.text || (result.botPaused ? 'Una persona del equipo te va a atender en breve.' : result.text);
+        // Si un humano tomó la conversación, avisamos y cortamos igual que una
+        // derivación (que, con su aviso a los admins, ya la hizo processMessage).
+        escalate = result.botPaused === true || result.actions.some((a) => a.type === 'escalateToHuman');
+      }
     } catch (error) {
       console.error('Voice respond error:', error);
     }

@@ -378,7 +378,7 @@ describe('routes/arena', () => {
         'biz_1',
         'hola',
         'WEB',
-        expect.objectContaining({ conversationId: 'c0' })
+        expect.objectContaining({ conversationId: 'c0', noHandoff: true })
       );
     });
 

@@ -63,6 +63,10 @@ router.post('/chat', requireAuth, tenantRateLimit({ name: 'ai-chat', max: 60 }),
     botId: data.botId,
     contactName: data.contactName,
     contactPhone: data.contactPhone,
+    // Solo lo usa el panel (usuarios autenticados: probador de /ia y el chat del
+    // dashboard); los clientes reales entran por /api/public/chat y los webhooks.
+    // Por eso nunca deriva, avisa a los ADMIN ni silencia la conversación.
+    noHandoff: true,
   });
   res.json(response);
 }));

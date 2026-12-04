@@ -273,6 +273,43 @@ describe('routes/voice', () => {
       expect(twiml.hangup).toHaveBeenCalled();
     });
 
+    it('escalateToHuman (derivación ya hecha por el cerebro): dice la respuesta y corta, sin avisos propios', async () => {
+      (resolveBusinessByNumber as ReturnType<typeof vi.fn>).mockResolvedValue('biz_1');
+      (prisma.conversation.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'c1' });
+      (processMessage as ReturnType<typeof vi.fn>).mockResolvedValue({
+        text: 'Te derivo con una persona del equipo.', actions: [{ type: 'escalateToHuman' }],
+      });
+
+      const res = await request(app)
+        .post('/api/voice/respond')
+        .type('form')
+        .send({ To: '+5491100000000', From: '+5491111111111', SpeechResult: 'quiero un turno' });
+
+      // El mock de Prisma no tiene `notification`: la ruta no avisa por su cuenta.
+      expect(res.status).toBe(200);
+      const twiml = (VoiceResponse as unknown as { last: { say: ReturnType<typeof vi.fn>; hangup: ReturnType<typeof vi.fn>; gather: ReturnType<typeof vi.fn> } }).last;
+      expect(twiml.say).toHaveBeenCalledTimes(1);
+      expect(twiml.say).toHaveBeenCalledWith(expect.anything(), 'Te derivo con una persona del equipo.');
+      expect(twiml.hangup).toHaveBeenCalled();
+      expect(twiml.gather).not.toHaveBeenCalled();
+    });
+
+    it('respuesta descartada (conversación cerrada en el medio): no promete una persona, repregunta', async () => {
+      (resolveBusinessByNumber as ReturnType<typeof vi.fn>).mockResolvedValue('biz_1');
+      (prisma.conversation.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'c1' });
+      (processMessage as ReturnType<typeof vi.fn>).mockResolvedValue({ text: '', actions: [], botPaused: true, discarded: true });
+
+      await request(app)
+        .post('/api/voice/respond')
+        .type('form')
+        .send({ To: '+5491100000000', From: '+5491111111111', SpeechResult: 'hola' });
+
+      const twiml = (VoiceResponse as unknown as { last: { say: ReturnType<typeof vi.fn>; gather: ReturnType<typeof vi.fn> } }).last;
+      expect(twiml.say).not.toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/persona del equipo/));
+      expect(twiml.say).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/Podés repetirlo/));
+      expect(twiml.gather).toHaveBeenCalled();
+    });
+
     it('la búsqueda de conversación filtra por canal VOICE (metadata.realChannel) y número', async () => {
       (resolveBusinessByNumber as ReturnType<typeof vi.fn>).mockResolvedValue('biz_1');
       (loadVoiceSettings as ReturnType<typeof vi.fn>).mockResolvedValue(CFG);

@@ -6,7 +6,7 @@
  * Se mockea Prisma, `lib/socket` (getIO → null), el motor de IA y la Voz de
  * Marca. Usamos un mensaje con intención CATALOG para evitar la llamada a la IA.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Prisma } from '@prisma/client';
 
 vi.mock('../../lib/prisma', () => ({
@@ -47,6 +47,7 @@ vi.mock('../../services/billing/quota', () => ({
 vi.mock('../../services/workflows', () => ({ dispatchEvent: vi.fn() }));
 
 import { prisma } from '../../lib/prisma';
+import { cache } from '../../lib/cache';
 import { getAIProviderForBusiness } from '../../services/ai/engine';
 import { getMessageQuota } from '../../services/billing/quota';
 import { dispatchEvent } from '../../services/workflows';
@@ -573,6 +574,219 @@ describe('services/chatbot — bot silenciado (humano atendiendo / esperando age
       expect(writes().every((d) => d.status === undefined)).toBe(true);
       expect(prisma.notification.create).not.toHaveBeenCalled();
       expect(mock(prisma.message.create).mock.calls.every((c) => c[0].data.role === 'USER')).toBe(true);
+    });
+  });
+
+  describe('derivación en el resto de los caminos con escalateToHuman', () => {
+    const botMessages = () => mock(prisma.message.create).mock.calls.filter((c) => c[0].data.role === 'BOT');
+    const handoffs = () => writes().filter((d) => d.status === 'HANDOFF');
+    const quota = (overQuota: boolean) => ({ used: overQuota ? 500 : 0, limit: 500, remaining: overQuota ? 0 : 500, overQuota, periodStart: '', periodEnd: null, plan: 'Free' });
+    const failingAI = () => mock(getAIProviderForBusiness).mockResolvedValue({ generateResponse: vi.fn().mockRejectedValue(new Error('IA caída')) });
+
+    const paths = [
+      { name: 'sin profesionales', message: 'quiero un turno', arrange: () => { mock(prisma.professional.count).mockResolvedValue(0); } },
+      { name: 'cupo agotado', message: 'hola, ¿tienen novedades?', arrange: () => { mock(getMessageQuota).mockResolvedValue(quota(true)); } },
+      { name: 'falla de la IA', message: 'hola, ¿tienen novedades?', arrange: () => { failingAI(); } },
+    ];
+    const all = [...paths, { name: 'pedido de un humano', message: 'quiero hablar con una persona', arrange: () => {} }];
+
+    beforeEach(() => {
+      cache.clear(); // la ventana de avisos vive en memoria (sin Redis)
+      mock(getMessageQuota).mockResolvedValue(quota(false));
+      mock(prisma.conversation.findFirst).mockResolvedValue(botConv);
+      dbRow(botConv);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    const send = (message: string, biz = 'biz_1') => processMessage(biz, message, 'WHATSAPP', { conversationId: 'c1' });
+
+    it.each(paths)('$name: pasa a ESPERANDO, avisa a los admins y le dice al cliente que lo deriva', async ({ message, arrange }) => {
+      arrange();
+
+      const res = await send(message);
+
+      expect(handoffs()).toHaveLength(1);
+      expect(handoffs()[0].metadata.waitingSince).toBeTruthy();
+      expect(handoffs()[0].metadata.handoffAckAt).toBeTruthy();
+      expect(res.text).toContain('Te derivo con una persona');
+      expect(res.actions).toEqual([{ type: 'escalateToHuman' }]);
+      expect(res.botPaused).toBeUndefined();
+      expect(botMessages()).toHaveLength(1);
+      expect(mock(prisma.notification.create).mock.calls.map((c) => c[0].data.userId).sort()).toEqual(['adm_1', 'adm_2']);
+      expect(mock(prisma.notification.create).mock.calls[0][0].data).toMatchObject({ businessId: 'biz_1', title: 'Handoff solicitado' });
+    });
+
+    it.each(paths)('$name: mientras sigue ESPERANDO no vuelve a avisar, ni a responder, ni a gastar IA o cupo', async ({ message, arrange }) => {
+      arrange();
+      const conv = waitingConv(ago(1 * MIN));
+      mock(prisma.conversation.findFirst).mockResolvedValue(conv);
+      dbRow(conv);
+
+      const res = await send(message);
+
+      expect(res.botPaused).toBe(true);
+      expect(handoffs()).toHaveLength(0);
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+      expect(getAIProviderForBusiness).not.toHaveBeenCalled();
+      expect(getMessageQuota).not.toHaveBeenCalled();
+      expect(botMessages()).toHaveLength(0);
+    });
+
+    it.each(all)('$name: si la transición falla, no promete una derivación ni avisa', async ({ message, arrange }) => {
+      arrange();
+      mock(prisma.conversation.update).mockImplementation(async ({ data }: { data: { status?: string } }) => {
+        if (data.status === 'HANDOFF') throw new Error('db caída');
+        return { status: 'OPEN', metadata: null };
+      });
+
+      const res = await send(message);
+
+      expect(res.text).not.toMatch(/te derivo|te va a contactar/i);
+      expect(res.text).toContain('contactá al negocio');
+      expect(res.actions).toEqual([]);
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+      expect(botMessages()[0][0].data.text).toBe(res.text);
+    });
+
+    it.each(paths)('$name: si la conversación se cerró en el medio, se descarta sin avisar', async ({ message, arrange }) => {
+      arrange();
+      dbRow({ status: 'CLOSED', metadata: null });
+
+      const res = await send(message);
+
+      expect(res).toMatchObject({ text: '', botPaused: true, discarded: true });
+      expect(handoffs()).toHaveLength(0);
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+      expect(botMessages()).toHaveLength(0);
+    });
+
+    it.each(paths)('$name: si un humano la tomó justo antes, no se pisa ni se avisa', async ({ message, arrange }) => {
+      arrange();
+      dbRow(humanConv());
+
+      const res = await send(message);
+
+      expect(res.botPaused).toBe(true);
+      expect(handoffs()).toHaveLength(0);
+      expect(prisma.notification.create).not.toHaveBeenCalled();
+      expect(botMessages()).toHaveLength(0);
+    });
+
+    it('si un humano la toma entre la derivación y el guardado, el acuse se descarta', async () => {
+      failingAI();
+      dbRows(botConv, humanConv());
+
+      const res = await send('hola, ¿tienen novedades?');
+
+      expect(res.botPaused).toBe(true);
+      expect(botMessages()).toHaveLength(0);
+    });
+
+    it.each(paths)('$name: en ráfaga deriva todas las conversaciones pero avisa una sola vez por negocio', async ({ message, arrange }) => {
+      arrange();
+
+      await send(message);
+      await send(message);
+      await send(message);
+
+      expect(handoffs()).toHaveLength(3);
+      expect(prisma.notification.create).toHaveBeenCalledTimes(2); // 2 admins, 1 vez
+
+      await send(message, 'biz_2'); // otro negocio tiene su propia ventana
+      expect(prisma.notification.create).toHaveBeenCalledTimes(4);
+    });
+
+    it('pasada la ventana vuelve a avisar', async () => {
+      failingAI();
+      await send('hola, ¿tienen novedades?');
+      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * MIN);
+
+      await send('hola, ¿tienen novedades?');
+
+      expect(prisma.notification.create).toHaveBeenCalledTimes(4);
+    });
+
+    it('los pedidos explícitos de un humano no se agrupan: cada derivación avisa', async () => {
+      await send('quiero hablar con una persona');
+      await send('quiero hablar con una persona');
+
+      expect(prisma.notification.create).toHaveBeenCalledTimes(4);
+    });
+
+    it('cupo agotado con la espera vencida: vuelve a derivar una vez, sin llamar a la IA', async () => {
+      mock(getMessageQuota).mockResolvedValue(quota(true));
+      const conv = waitingConv(ago(16 * MIN));
+      mock(prisma.conversation.findFirst).mockResolvedValue(conv);
+      // expire (vencida) -> handoff (ya liberada) -> guardado (esperando).
+      dbRows(conv, { status: 'OPEN', metadata: {} }, waitingConv());
+
+      await send('hola, ¿tienen novedades?');
+
+      expect(handoffs()).toHaveLength(1);
+      expect(botMessages()).toHaveLength(1);
+      expect(getAIProviderForBusiness).not.toHaveBeenCalled();
+    });
+
+    describe('chat de prueba del panel (noHandoff)', () => {
+      const test = (message: string) => processMessage('biz_1', message, 'WEB', { conversationId: 'c1', noHandoff: true });
+
+      it.each(paths)('$name: no deriva, no avisa ni silencia; explica el fallo sin prometer una persona', async ({ message, arrange }) => {
+        arrange();
+
+        const res = await test(message);
+
+        expect(handoffs()).toHaveLength(0);
+        expect(prisma.notification.create).not.toHaveBeenCalled();
+        expect(prisma.user.findMany).not.toHaveBeenCalled();
+        expect(res.botPaused).toBeUndefined();
+        expect(res.actions).toEqual([]);
+        expect(res.text).toMatch(/^Modo prueba:/);
+        expect(res.text).not.toMatch(/te derivo|te va a contactar/i);
+        expect(botMessages()[0][0].data.text).toBe(res.text);
+      });
+
+      it('pedido de un humano: responde el acuse aclarando que es una prueba, sin derivar ni avisar', async () => {
+        const res = await test('quiero hablar con una persona');
+
+        expect(res.intent).toBe('HUMAN');
+        expect(res.text).toContain('en breve te va a contactar una persona');
+        expect(res.text).toContain('Modo prueba');
+        expect(res.actions).toEqual([]);
+        expect(handoffs()).toHaveLength(0);
+        expect(prisma.notification.create).not.toHaveBeenCalled();
+        expect(res.botPaused).toBeUndefined();
+      });
+
+      it('después de un fallo en prueba el bot sigue respondiendo (la conversación no quedó silenciada)', async () => {
+        failingAI();
+        await test('hola, ¿tienen novedades?');
+        mock(getAIProviderForBusiness).mockResolvedValue({ generateResponse: vi.fn().mockResolvedValue('respuesta del bot') });
+
+        const res = await test('hola de nuevo, ¿tienen novedades?');
+
+        expect(res.text).toBe('respuesta del bot');
+        expect(writes().every((d) => d.status === undefined)).toBe(true);
+      });
+
+      it('sin la opción (canales reales) el mismo fallo sí deriva', async () => {
+        failingAI();
+
+        await processMessage('biz_1', 'hola, ¿tienen novedades?', 'WEB', { conversationId: 'c1' });
+
+        expect(handoffs()).toHaveLength(1);
+      });
+    });
+
+    it('si falla el aviso a los admins, la derivación y la respuesta se mantienen', async () => {
+      failingAI();
+      mock(prisma.user.findMany).mockRejectedValue(new Error('db caída'));
+
+      const res = await send('hola, ¿tienen novedades?');
+
+      expect(res.text).toContain('Te derivo con una persona');
+      expect(handoffs()).toHaveLength(1);
+      expect(botMessages()).toHaveLength(1);
     });
   });
 

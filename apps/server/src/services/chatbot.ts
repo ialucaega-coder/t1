@@ -17,6 +17,7 @@ import { loadSystemPrompt } from './ai/system-prompt';
 import { getMessageQuota } from './billing/quota';
 import { dispatchEvent } from './workflows';
 import { lockSingleton } from '../lib/singletonLock';
+import { sharedTryLock } from '../lib/sharedState';
 import type { ConversationAttribution } from './whatsapp/attribution';
 import {
   isBotSilenced,
@@ -24,6 +25,9 @@ import {
   isPauseNoticeDue,
   stampPauseNotice,
   transitionAttention,
+  getAttentionState,
+  DEFAULT_WAITING_MS,
+  type TransitionResult,
 } from './conversationState';
 
 /**
@@ -97,6 +101,11 @@ export interface ChatbotResponse {
    * va vacío. Los canales asíncronos (WhatsApp, Instagram, Messenger) NO envían nada.
    */
   botPaused?: boolean;
+  /**
+   * true cuando la respuesta se descartó porque la conversación se cerró (o ya no
+   * existe): nadie la va a atender, así que ningún canal debe prometerlo.
+   */
+  discarded?: boolean;
 }
 
 /** Aviso que ven los canales síncronos mientras un humano atiende la conversación. */
@@ -108,7 +117,101 @@ export const BOT_PAUSED_NOTICE = 'Una persona del equipo está atendiendo tu con
  * asíncronos no envían nada (`botPaused`, texto vacío).
  */
 function discardedResponse(conversationId: string, intent: ChatIntent): ChatbotResponse & { conversationId: string } {
-  return { text: '', intent, actions: [], conversationId, botPaused: true };
+  return { text: '', intent, actions: [], conversationId, botPaused: true, discarded: true };
+}
+
+/** Motivo por el que el bot deriva una conversación a una persona. */
+type HandoffCause = 'HUMAN' | 'NO_PROFESSIONALS' | 'QUOTA' | 'AI_ERROR';
+
+interface HandoffPlan {
+  /** Lo que lee el cliente cuando la derivación se hizo de verdad. */
+  text: string;
+  /** Lo que lee si la derivación falló: no promete que alguien lo vaya a atender. */
+  failedText: string;
+  /**
+   * Chat de prueba del panel (`noHandoff`): no se deriva nada, así que se le
+   * explica a quien prueba qué pasó y qué haría el bot en un canal real.
+   */
+  testText: string;
+  /** Cuerpo del aviso a los ADMIN. */
+  notice: (channel: ChatChannel) => string;
+  /**
+   * Como mucho un aviso por negocio y motivo en esta ventana, para fallas que
+   * afectan a muchas conversaciones a la vez (cada una igual queda ESPERANDO en el
+   * Inbox). Sin ventana (pedido explícito del cliente) se avisa cada derivación.
+   */
+  noticeWindowMs?: number;
+}
+
+const HANDOFFS: Record<HandoffCause, HandoffPlan> = {
+  HUMAN: {
+    text: 'Entendido, en breve te va a contactar una persona del equipo. Gracias por tu paciencia.',
+    failedText: 'Disculpá, en este momento no pude pasar tu consulta al equipo. Probá de nuevo en un ratito o contactá al negocio directamente.',
+    testText: 'Entendido, en breve te va a contactar una persona del equipo. Gracias por tu paciencia.\n\n(Modo prueba: en un canal real la conversación pasaría al equipo y se avisaría a los administradores; acá no se deriva ni se avisa a nadie.)',
+    notice: (channel) => `Un cliente pidió hablar con un humano en el chat (${channel}).`,
+  },
+  NO_PROFESSIONALS: {
+    text: 'Por ahora no tenemos profesionales disponibles para agendar. Te derivo con una persona del equipo.',
+    failedText: 'Por ahora no tenemos profesionales disponibles para agendar. Probá de nuevo más tarde o contactá al negocio directamente.',
+    testText: 'Modo prueba: no hay profesionales disponibles para agendar (revisá la sección Profesionales). En un canal real el bot derivaría la conversación al equipo; acá no se deriva ni se avisa a nadie.',
+    notice: (channel) => `Un cliente quiso agendar y no hay profesionales disponibles (${channel}). Revisá las conversaciones en espera.`,
+    noticeWindowMs: DEFAULT_WAITING_MS,
+  },
+  QUOTA: {
+    text: 'Este asistente alcanzó el límite de mensajes de su plan por este período. Te derivo con una persona del equipo.',
+    failedText: 'Este asistente alcanzó el límite de mensajes de su plan por este período. Escribinos de nuevo más tarde o contactá al negocio directamente.',
+    testText: 'Modo prueba: el negocio alcanzó el límite de mensajes de su plan por este período, así que el bot no usa la IA. En un canal real derivaría la conversación al equipo; acá no se deriva ni se avisa a nadie.',
+    notice: (channel) => `Se alcanzó el límite de mensajes del plan y el bot está derivando consultas (${channel}). Revisá las conversaciones en espera.`,
+    noticeWindowMs: 6 * 60 * 60 * 1000,
+  },
+  AI_ERROR: {
+    text: 'Disculpá, en este momento no puedo responder automáticamente. Te derivo con una persona del equipo.',
+    failedText: 'Disculpá, en este momento no puedo responder automáticamente. Probá de nuevo en un ratito o contactá al negocio directamente.',
+    testText: 'Modo prueba: el motor de IA no pudo generar una respuesta (revisá el motor activo y sus API keys en la sección IA). En un canal real el bot derivaría la conversación al equipo; acá no se deriva ni se avisa a nadie.',
+    notice: (channel) => `El bot no pudo generar una respuesta y derivó la consulta (${channel}). Revisá las conversaciones en espera.`,
+    noticeWindowMs: DEFAULT_WAITING_MS,
+  },
+};
+
+/**
+ * Avisa a TODOS los admins activos (no solo al primero) de una derivación hecha por
+ * el bot. Best-effort: la conversación ya quedó derivada, así que un fallo acá solo
+ * se loguea y no deja al cliente sin respuesta.
+ */
+async function notifyAdminsOfHandoff(
+  businessId: string,
+  conversationId: string,
+  channel: ChatChannel,
+  cause: HandoffCause,
+): Promise<void> {
+  const { notice, noticeWindowMs } = HANDOFFS[cause];
+  try {
+    const admins = await prisma.user.findMany({
+      where: { businessId, role: 'ADMIN', isActive: true },
+      select: { id: true },
+    });
+    if (admins.length === 0) {
+      console.warn('Handoff solicitado pero el negocio no tiene ADMIN activo para avisar', { businessId, conversationId });
+      return;
+    }
+    if (noticeWindowMs && !(await sharedTryLock(`handoff-notice:${businessId}:${cause}`, noticeWindowMs))) return;
+    await Promise.all(
+      admins.map((admin) =>
+        prisma.notification.create({
+          data: {
+            userId: admin.id,
+            type: 'GENERAL',
+            channel: 'PUSH',
+            title: 'Handoff solicitado',
+            body: notice(channel),
+            businessId,
+          },
+        }).catch(() => {}),
+      ),
+    );
+  } catch (err) {
+    console.error('No se pudo avisar a los admins de la derivación:', (err as Error).message);
+  }
 }
 
 /**
@@ -205,6 +308,12 @@ export interface ProcessMessageOptions {
    * que no lo tienen) el comportamiento es el de siempre.
    */
   externalId?: string;
+  /**
+   * Chat de prueba del panel (Arena, /api/ai/chat): los caminos que en un canal
+   * real derivan a una persona NO cambian el estado de la conversación, no avisan
+   * a los ADMIN ni silencian al bot; responden un texto que explica qué pasó.
+   */
+  noHandoff?: boolean;
 }
 
 /**
@@ -422,10 +531,7 @@ function formatCatalogText(catalog: Awaited<ReturnType<typeof getActiveCatalog>>
 async function handleBookingIntent(businessId: string): Promise<{ text: string; actions: ChatAction[] }> {
   const professionals = await prisma.professional.count({ where: { businessId, isAvailable: true } });
   if (professionals === 0) {
-    return {
-      text: 'Por ahora no tenemos profesionales disponibles para agendar. Te derivo con una persona del equipo.',
-      actions: [{ type: 'escalateToHuman' }],
-    };
+    return { text: HANDOFFS.NO_PROFESSIONALS.text, actions: [{ type: 'escalateToHuman' }] };
   }
   return {
     text: 'Genial, te ayudo a agendar un turno. ¿Qué servicio te interesa y qué día/horario preferís?',
@@ -526,53 +632,19 @@ export async function processMessage(
   let usage: TokenUsage | undefined;
   let aiLatencyMs: number | undefined;
 
-  // La derivación la hace el propio bot en este turno: el acuse al cliente es esta
-  // misma respuesta (queda marcado en metadata para no repetirlo).
-  let handedOffNow = false;
+  // Motivo de derivación de este turno (si lo hay): todos terminan en la misma
+  // transición y aviso, más abajo.
+  let handoffCause: HandoffCause | undefined;
 
   if (intent === 'HUMAN') {
-    responseText = 'Entendido, en breve te va a contactar una persona del equipo. Gracias por tu paciencia.';
+    handoffCause = 'HUMAN';
+    responseText = HANDOFFS.HUMAN.text;
     actions = [{ type: 'escalateToHuman', payload: { channel } }];
-
-    // BOT -> ESPERANDO en una transacción. Si alguien la tomó justo antes (changed
-    // = false) no se pisa ni se acusa recibo: el bot se queda callado.
-    const handoff = await transitionAttention(conversation.id, businessId, { type: 'handoff', ack: true });
-    if (!handoff.ok) {
-      // Cerrada (o ya no existe) mientras tanto: no se acusa recibo, no se avisa a
-      // los admins ni se guarda respuesta del bot.
-      return discardedResponse(conversation.id, intent);
-    }
-    if (!handoff.changed) {
-      return silencedResponse(conversation.id, businessId, handoff.metadata, intent);
-    }
-    handedOffNow = true;
-
-    // Aviso a TODOS los admins activos (no solo al primero). Sin admin: se loguea.
-    const admins = await prisma.user.findMany({
-      where: { businessId, role: 'ADMIN', isActive: true },
-      select: { id: true },
-    });
-    if (admins.length === 0) {
-      console.warn('Handoff solicitado pero el negocio no tiene ADMIN activo para avisar', { businessId, conversationId: conversation.id });
-    }
-    await Promise.all(
-      admins.map((admin) =>
-        prisma.notification.create({
-          data: {
-            userId: admin.id,
-            type: 'GENERAL',
-            channel: 'PUSH',
-            title: 'Handoff solicitado',
-            body: `Un cliente pidió hablar con un humano en el chat (${channel}).`,
-            businessId,
-          },
-        }).catch(() => {}),
-      ),
-    );
   } else if (intent === 'BOOKING') {
     const result = await handleBookingIntent(businessId);
     responseText = result.text;
     actions = result.actions;
+    if (actions.some((a) => a.type === 'escalateToHuman')) handoffCause = 'NO_PROFESSIONALS';
   } else if (intent === 'CATALOG') {
     const result = await handleCatalogIntent(businessId);
     responseText = result.text;
@@ -582,7 +654,8 @@ export async function processMessage(
     // costo) ni construimos el prompt. Enforcea el `maxMessages` del plan, que
     // antes solo se mostraba pero no se aplicaba. Escala por plan y se comparte
     // entre instancias vía la DB (el conteo es autoritativo; ver billing/quota).
-    responseText = 'Este asistente alcanzó el límite de mensajes de su plan por este período. Escribinos de nuevo más tarde o contactá al negocio directamente.';
+    handoffCause = 'QUOTA';
+    responseText = HANDOFFS.QUOTA.text;
     actions = [{ type: 'escalateToHuman' }];
   } else {
     // Las lecturas del turno son independientes entre sí: se lanzan juntas y la
@@ -638,8 +711,43 @@ export async function processMessage(
       aiLatencyMs = Date.now() - aiStart;
     } catch (error) {
       console.error('Error generando respuesta de IA:', error);
-      responseText = 'Disculpá, en este momento no puedo responder automáticamente. ¿Querés que te derive con una persona del equipo?';
+      handoffCause = 'AI_ERROR';
+      responseText = HANDOFFS.AI_ERROR.text;
       actions = [{ type: 'escalateToHuman' }];
+    }
+  }
+
+  // La derivación la hace el propio bot en este turno: el acuse al cliente es esta
+  // misma respuesta (queda marcado en metadata para no repetirlo). Mientras siga
+  // ESPERANDO el bot está silenciado (arriba), así que no se vuelve a derivar ni a
+  // avisar en cada mensaje.
+  let handedOffNow = false;
+  if (handoffCause && options.noHandoff) {
+    responseText = HANDOFFS[handoffCause].testText;
+    actions = actions.filter((a) => a.type !== 'escalateToHuman');
+  } else if (handoffCause) {
+    // BOT -> ESPERANDO en su propia transacción, que termina antes de la de
+    // persistir: nunca hay dos locks anidados.
+    let handoff: TransitionResult | null = null;
+    try {
+      handoff = await transitionAttention(conversation.id, businessId, { type: 'handoff', ack: true });
+    } catch (err) {
+      console.error('No se pudo derivar la conversación:', (err as Error).message);
+    }
+
+    if (!handoff) {
+      responseText = HANDOFFS[handoffCause].failedText;
+      actions = actions.filter((a) => a.type !== 'escalateToHuman');
+    } else if (!handoff.ok) {
+      // Cerrada (o ya no existe) mientras tanto: no se acusa recibo, no se avisa a
+      // los admins ni se guarda respuesta del bot.
+      return discardedResponse(conversation.id, intent);
+    } else if (!handoff.changed) {
+      // Alguien la tomó (o ya se derivó) justo antes: no se pisa ni se acusa recibo.
+      return silencedResponse(conversation.id, businessId, handoff.metadata, intent);
+    } else {
+      handedOffNow = true;
+      await notifyAdminsOfHandoff(businessId, conversation.id, channel, handoffCause);
     }
   }
 
@@ -660,8 +768,10 @@ export async function processMessage(
       select: { status: true, metadata: true },
     });
     if (cur?.status === 'CLOSED') return { kind: 'closed' as const };
-    // En el turno de derivación la conversación ya está en HANDOFF por nosotros.
-    if (!handedOffNow && cur && isBotSilenced(cur)) {
+    // En el turno de derivación la conversación ya está ESPERANDO por nosotros; si
+    // mientras tanto un humano la tomó, el acuse también se descarta.
+    const waitingByUs = handedOffNow && cur && getAttentionState(cur) === 'ESPERANDO';
+    if (cur && isBotSilenced(cur) && !waitingByUs) {
       return { kind: 'silenced' as const, metadata: cur.metadata };
     }
     const message = await tx.message.create({

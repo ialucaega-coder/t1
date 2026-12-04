@@ -231,6 +231,9 @@ router.post(
       conversationId,
       contactName: 'Prueba Arena',
       systemPromptExtra,
+      // Chat de prueba: un fallo (IA, cupo, sin profesionales) o un pedido de humano
+      // no deriva la conversación, no avisa a los ADMIN ni silencia al bot.
+      noHandoff: true,
     });
     res.json({
       reply: result.text,

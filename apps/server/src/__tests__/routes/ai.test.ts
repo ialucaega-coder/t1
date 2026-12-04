@@ -70,6 +70,12 @@ describe('routes/ai', () => {
       expect(mock(processMessage)).toHaveBeenCalledWith('biz_1', 'hola', 'WEB', expect.any(Object));
     });
 
+    it('es el chat de prueba del panel: nunca deriva (noHandoff)', async () => {
+      mock(processMessage).mockResolvedValue({ text: 'hola', conversationId: 'c1', intent: 'FAQ', actions: [] });
+      await request(app).post('/api/ai/chat').send({ message: 'quiero hablar con una persona', channel: 'WHATSAPP' });
+      expect(mock(processMessage).mock.calls[0][3]).toMatchObject({ noHandoff: true });
+    });
+
     it('rechaza (400) un mensaje vacío', async () => {
       const res = await request(app).post('/api/ai/chat').send({ message: '' });
       expect(res.status).toBe(400);
