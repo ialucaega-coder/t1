@@ -48,7 +48,7 @@ jobs:
       IMAGE_NAME: server
     steps:
       - name: Checkout del repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Autenticar contra Google Cloud
         uses: google-github-actions/auth@v2
