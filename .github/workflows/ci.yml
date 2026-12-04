@@ -230,7 +230,7 @@ jobs:
 
       - name: Subir reporte de cobertura
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: |
@@ -324,7 +324,7 @@ jobs:
 
       - name: Subir reporte de Playwright
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: |
@@ -389,14 +389,14 @@ jobs:
         run: npm run build
 
       - name: Subir artefactos de build (apps/web/.next)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: web-build
           path: apps/web/.next
           retention-days: 3
 
       - name: Subir artefactos de build (apps/server/dist)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: server-build
           path: apps/server/dist
