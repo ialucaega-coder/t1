@@ -61,7 +61,8 @@ describe('MovimientosPage: totales reales', () => {
   it('si el resumen falla no rompe la lista y muestra "—"', async () => {
     getTransactionsSummary.mockRejectedValue(new Error('boom'));
     render(<MovimientosPage />);
+    // La tarjeta ya muestra "—" antes de cargar: primero esperamos la lista.
+    expect(await screen.findByText('130 transacciones')).toBeInTheDocument();
     await waitFor(() => expect(card('Neto')).toBe('—'));
-    expect(screen.getByText('130 transacciones')).toBeInTheDocument();
   });
 });
