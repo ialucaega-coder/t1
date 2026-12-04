@@ -5,11 +5,28 @@ import { authRateLimit } from '../middleware/rateLimit';
 import { validate } from '../middleware/validate';
 import { asyncHandler } from '../middleware/errorHandler';
 import { z } from 'zod';
-import { registerSchema, loginSchema, twoFactorCodeSchema, secondFactorCodeSchema, passwordSchema, acceptInviteSchema, RegisterInput, LoginInput, AcceptInviteInput } from '../validators/auth';
+import {
+  registerSchema,
+  loginSchema,
+  twoFactorCodeSchema,
+  secondFactorCodeSchema,
+  passwordSchema,
+  acceptInviteSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
+  verifyEmailSchema,
+  RegisterInput,
+  LoginInput,
+  AcceptInviteInput,
+  ForgotPasswordInput,
+  ResetPasswordInput,
+  VerifyEmailInput,
+} from '../validators/auth';
 import { requireAuth } from '../middleware/auth';
 import { getAuthSecret, JWT_ALGORITHM } from '../lib/secrets';
 import { sharedIncr } from '../lib/sharedState';
-import { revokeUserSessions, isSessionRevoked } from '../services/auth/revocation';
+import { revokeUserSessions, isSessionRevoked, getSessionCutoffFresh } from '../services/auth/revocation';
+import { hasPanelAccess } from '../services/auth/panelAccess';
 import { isBusinessActive } from '../services/auth/businessStatus';
 import { generateTwoFactorSetup, verifyTwoFactorToken } from '../services/twoFactor';
 import {
@@ -21,6 +38,22 @@ import {
 import { hashPassword, verifyPassword, equalizeVerifyTiming } from '../lib/password';
 import { acceptInvite, isInviteTokenLive, InviteError } from '../services/team/invitations';
 import { acceptInviteRateLimit } from '../services/team/inviteRateLimit';
+import { AuthTokenError } from '../services/auth/singleUseTokens';
+import { passwordResetTokens, consumePasswordReset, requestPasswordReset } from '../services/auth/passwordReset';
+import {
+  markEmailVerificationPending,
+  isEmailVerificationPending,
+  getEmailVerificationStatus,
+  consumeEmailVerification,
+  sendVerificationEmail,
+} from '../services/auth/emailVerification';
+import {
+  forgotPasswordIpLimit,
+  resetPasswordIpLimit,
+  verifyEmailIpLimit,
+  resendVerificationLimit,
+} from '../services/auth/authRateLimits';
+import { runAfterResponse } from '../services/auth/backgroundJobs';
 
 const updateMeSchema = z.object({
   name: z.string().max(100).optional(),
@@ -155,10 +188,28 @@ router.post(
 
     auditAuthEvent('AUTH_REGISTER', req, { userId: user.id, businessId: business.id });
 
+    // Verificación de email NO bloqueante: el usuario nuevo queda "pendiente" (ve un
+    // aviso en el panel) y el mail sale DESPUÉS de responder. Ninguna de las dos cosas
+    // puede hacer fallar el registro.
+    let emailVerificationPending = false;
+    try {
+      await markEmailVerificationPending(business.id, user.id);
+      emailVerificationPending = true;
+    } catch (err) {
+      console.error('[auth] No se pudo marcar la verificación de email pendiente:', (err as Error).message);
+    }
+    if (emailVerificationPending) {
+      runAfterResponse(
+        () => sendVerificationEmail({ businessId: business.id, userId: user.id, email: user.email, name: user.name }),
+        'el mail de verificación',
+      );
+    }
+
     res.status(201).json({
       token,
       user: { id: user.id, email: user.email, name: user.name, role: user.role },
       business: { id: business.id, name: business.name, slug: business.slug },
+      emailVerificationPending,
     });
   })
 );
@@ -193,6 +244,22 @@ router.post(
         userId: user.id,
         businessId: user.businessId,
         metadata: { reason: 'inactive_account' },
+      });
+      res.status(401).json({ error: 'Invalid credentials' });
+      return;
+    }
+
+    // Solo cuentas del panel entran con contraseña: ADMIN, o CLIENT/PROFESSIONAL con un
+    // TeamMember ACTIVE del mismo email y negocio (invitación aceptada; un VIEWER se
+    // guarda como CLIENT). Los clientes de reservas públicas, Telegram o la ficha de
+    // Clientes y los profesionales sin invitación nunca eligieron una contraseña: misma
+    // respuesta genérica y mismo costo de tiempo que unas credenciales inválidas.
+    if (!(await hasPanelAccess(user))) {
+      await equalizeVerifyTiming();
+      auditAuthEvent('AUTH_LOGIN_FAILURE', req, {
+        userId: user.id,
+        businessId: user.businessId,
+        metadata: { reason: 'no_panel_access' },
       });
       res.status(401).json({ error: 'Invalid credentials' });
       return;
@@ -273,6 +340,34 @@ router.post(
       }
     }
 
+    // Si hay un corte de revocación en ESTE mismo segundo (reset de contraseña o logout
+    // recién hechos), un token con iat = ahora (en segundos enteros) caería del lado
+    // revocado y el usuario quedaría afuera apenas entra. Mismo arreglo que PATCH /me:
+    // iat = segundo siguiente al corte. Para no "salvar" un login con la contraseña VIEJA
+    // que corrió en paralelo con el reset, se exige que el hash verificado siga siendo el
+    // vigente (el reset escribe clave y corte en la misma transacción). Fail open: sin
+    // poder leer el corte, se emite como siempre.
+    let iatSeconds: number | undefined;
+    try {
+      const cutoff = await getSessionCutoffFresh(user.businessId, user.id);
+      const nowMs = Date.now();
+      if (cutoff !== undefined && cutoff > Math.floor(nowMs / 1000) * 1000 && cutoff - nowMs < 2000) {
+        const current = await prisma.user.findUnique({ where: { id: user.id }, select: { passwordHash: true } });
+        if (!current || current.passwordHash !== user.passwordHash) {
+          auditAuthEvent('AUTH_LOGIN_FAILURE', req, {
+            userId: user.id,
+            businessId: user.businessId,
+            metadata: { reason: 'password_changed_concurrently' },
+          });
+          res.status(401).json({ error: 'Invalid credentials' });
+          return;
+        }
+        iatSeconds = Math.floor(cutoff / 1000) + 1;
+      }
+    } catch {
+      /* fail open */
+    }
+
     await prisma.user.update({
       where: { id: user.id },
       data: { failedLogins: 0, lockedUntil: null, lastLoginAt: new Date() },
@@ -295,7 +390,7 @@ router.post(
       }
     }
 
-    const token = signToken({ userId: user.id, businessId: user.businessId, role: user.role });
+    const token = signToken({ userId: user.id, businessId: user.businessId, role: user.role }, iatSeconds);
     setSessionCookie(res, token);
 
     auditAuthEvent('AUTH_LOGIN_SUCCESS', req, { userId: user.id, businessId: user.businessId });
@@ -400,9 +495,12 @@ router.get(
         res.status(403).json({ error: 'Account suspended' });
         return;
       }
+      // Nunca lanza: ante un error de DB el aviso simplemente no se muestra.
+      const emailVerificationPending = await isEmailVerificationPending(user.businessId, user.id);
       res.json({
         user: { id: user.id, email: user.email, name: user.name, role: user.role },
         business: { id: user.business.id, name: user.business.name, slug: user.business.slug },
+        emailVerificationPending,
       });
     } catch {
       res.status(401).json({ error: 'Invalid token' });
@@ -473,11 +571,23 @@ router.patch(
       return;
     }
 
-    const updated = await prisma.user.update({
-      where: { id: payload.userId },
-      data: update,
-      include: { business: true },
-    });
+    // Al cambiar la contraseña también se invalidan los links de reset pendientes (un
+    // link viejo en el mail no debe poder pisar la clave recién elegida). Todo atómico.
+    const updated = update.passwordHash
+      ? await prisma.$transaction(async (tx) => {
+          const row = await tx.user.update({
+            where: { id: payload.userId },
+            data: update,
+            include: { business: true },
+          });
+          await passwordResetTokens.revokeAllTx(tx, payload.businessId, payload.userId);
+          return row;
+        })
+      : await prisma.user.update({
+          where: { id: payload.userId },
+          data: update,
+          include: { business: true },
+        });
 
     // Si cambió la contraseña, revocamos TODAS las sesiones emitidas hasta AHORA
     // (incluida la actual) y devolvemos un token nuevo. Antes el corte era el `iat`
@@ -516,6 +626,143 @@ router.post(
     auditAuthEvent('AUTH_LOGOUT', req, { userId: req.auth!.userId, businessId: req.auth!.businessId });
     res.status(204).send();
   })
+);
+
+// ─── Recuperar contraseña ────────────────────────────────────────────
+
+/** Respuesta ÚNICA de /forgot-password, exista o no la cuenta (sin enumerar emails). */
+export const FORGOT_PASSWORD_MESSAGE =
+  'Si el email corresponde a una cuenta, en unos minutos te llega un link para restablecer la contraseña.';
+/** Mensaje único ante CUALQUIER fallo del canje (token inválido, usado, vencido, cuenta dada de baja...). */
+export const RESET_GENERIC_ERROR =
+  'El link para restablecer la contraseña no es válido o ya venció. Pedí uno nuevo.';
+
+/**
+ * Pide el link para restablecer la contraseña (público). Responde SIEMPRE lo mismo y
+ * en el acto: la búsqueda del usuario y el envío del mail corren después de responder
+ * (sin diferencias de timing apreciables entre un email registrado y uno que no).
+ * Límites: el general de /auth y uno propio por IP (429); el tope por email es
+ * silencioso (misma respuesta, no se manda nada).
+ */
+router.post(
+  '/forgot-password',
+  authRateLimit,
+  forgotPasswordIpLimit,
+  validate(forgotPasswordSchema),
+  (req, res) => {
+    const { email } = req.body as ForgotPasswordInput;
+    auditAuthEvent('AUTH_PASSWORD_RESET_REQUESTED', req);
+    res.json({ message: FORGOT_PASSWORD_MESSAGE });
+    runAfterResponse(() => requestPasswordReset(email), 'el pedido de restablecer contraseña');
+  },
+);
+
+/**
+ * Canjea el link y fija la nueva contraseña (misma política que el registro). Revoca
+ * TODAS las sesiones del usuario, resetea el bloqueo por intentos, invalida los otros
+ * links pendientes y marca el email como verificado. NO desactiva el 2FA y NO inicia
+ * sesión: el usuario entra con la contraseña nueva (y su segundo factor, si lo tiene).
+ */
+router.post(
+  '/reset-password',
+  authRateLimit,
+  resetPasswordIpLimit,
+  validate(resetPasswordSchema),
+  asyncHandler(async (req, res) => {
+    const data = req.body as ResetPasswordInput;
+
+    // Descarta tokens inexistentes/vencidos ANTES de gastar un hash Argon2 (CPU) en un
+    // request anónimo. El canje de abajo revalida todo bajo lock.
+    if (!(await passwordResetTokens.isLive(data.token))) {
+      auditAuthEvent('AUTH_PASSWORD_RESET_REJECTED', req, { metadata: { reason: 'invalid_or_expired' } });
+      res.status(400).json({ error: RESET_GENERIC_ERROR });
+      return;
+    }
+
+    const passwordHash = await hashPassword(data.password);
+    let result: Awaited<ReturnType<typeof consumePasswordReset>>;
+    try {
+      // Clave nueva + corte de revocación de TODAS las sesiones en una sola transacción.
+      result = await consumePasswordReset({ token: data.token, passwordHash });
+    } catch (err) {
+      if (err instanceof AuthTokenError) {
+        auditAuthEvent('AUTH_PASSWORD_RESET_REJECTED', req, { metadata: { reason: err.reason.toLowerCase() } });
+        res.status(400).json({ error: RESET_GENERIC_ERROR });
+        return;
+      }
+      auditAuthEvent('AUTH_PASSWORD_RESET_REJECTED', req, { metadata: { reason: 'error' } });
+      throw err;
+    }
+
+    // Ya commiteado: la auditoría va SIEMPRE; refrescar la caché y cortar los sockets
+    // es best-effort (el corte ya está en la base y las demás instancias lo leen en ≤ 15 s).
+    auditAuthEvent('AUTH_PASSWORD_RESET', req, { userId: result.userId, businessId: result.businessId });
+    try {
+      result.afterCommit();
+    } catch (err) {
+      console.error('[auth] Reset aplicado, pero no se pudo refrescar la revocación local:', (err as Error).message);
+    }
+    clearSessionCookie(res);
+    res.json({ message: 'Tu contraseña se actualizó. Iniciá sesión con la nueva.' });
+  }),
+);
+
+// ─── Verificación de email (no bloqueante) ───────────────────────────
+
+export const VERIFY_EMAIL_GENERIC_ERROR =
+  'El link de verificación no es válido o ya venció. Pedí uno nuevo desde el panel.';
+
+/** Canjea el link de verificación (público: el link puede abrirse en otro navegador). */
+router.post(
+  '/verify-email',
+  authRateLimit,
+  verifyEmailIpLimit,
+  validate(verifyEmailSchema),
+  asyncHandler(async (req, res) => {
+    const { token } = req.body as VerifyEmailInput;
+    try {
+      const { userId, businessId } = await consumeEmailVerification(token);
+      auditAuthEvent('AUTH_EMAIL_VERIFIED', req, { userId, businessId });
+      res.json({ verified: true });
+    } catch (err) {
+      if (err instanceof AuthTokenError) {
+        auditAuthEvent('AUTH_EMAIL_VERIFICATION_REJECTED', req, { metadata: { reason: err.reason.toLowerCase() } });
+        res.status(400).json({ error: VERIFY_EMAIL_GENERIC_ERROR });
+        return;
+      }
+      throw err;
+    }
+  }),
+);
+
+/**
+ * Reenvía el mail de verificación al usuario autenticado (emite un link nuevo e invalida
+ * el anterior). Solo si está pendiente: a una cuenta ya verificada o previa a esta
+ * función no se le manda nada. Tope propio por usuario.
+ */
+router.post(
+  '/resend-verification',
+  requireAuth,
+  resendVerificationLimit,
+  asyncHandler(async (req, res) => {
+    const { userId, businessId } = req.auth!;
+    const status = await getEmailVerificationStatus(businessId, userId);
+    if (status !== 'pending') {
+      res.json({ emailVerificationPending: false, sent: false });
+      return;
+    }
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { email: true, name: true, isActive: true, deletedAt: true },
+    });
+    if (!user || !user.isActive || user.deletedAt) {
+      res.status(401).json({ error: 'User not found' });
+      return;
+    }
+    const sent = await sendVerificationEmail({ businessId, userId, email: user.email, name: user.name });
+    auditAuthEvent('AUTH_EMAIL_VERIFICATION_SENT', req, { userId, businessId, metadata: { sent } });
+    res.json({ emailVerificationPending: true, sent });
+  }),
 );
 
 // ─── 2FA (TOTP) ──────────────────────────────────────────────────────

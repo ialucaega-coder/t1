@@ -15,6 +15,7 @@ import {
   purgeExpiredOtps,
   purgeOldIdempotencyKeys,
   purgeOldMercadoPagoRows,
+  purgeExpiredAuthTokens,
   runPurge,
 } from '../../services/maintenance/purge';
 
@@ -158,8 +159,71 @@ describe('runPurge', () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     exec.mockRejectedValueOnce(new Error('db')).mockResolvedValueOnce(3);
     const out = await runPurge();
-    expect(out).toEqual({ otps: 0, idempotency: 3, mercadopago: 0 });
+    expect(out).toEqual({ otps: 0, idempotency: 3, mercadopago: 0, authTokens: 0 });
     expect(err).toHaveBeenCalled();
     err.mockRestore();
+  });
+});
+
+describe('purgeExpiredAuthTokens', () => {
+  /** Emula el DELETE: type = ANY(tipos), isActive=false, expiresAt numérico <= ahora. */
+  function fakeTable(rows: { id: string; type: string; isActive: boolean; config: Record<string, unknown> }[]) {
+    exec.mockImplementation(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      const sql = strings.join('?');
+      expect(sql).toContain('"isActive" = false');
+      expect(sql).toContain("config->>'expiresAt'");
+      const [types, now] = values as [string[], number];
+      const doomed = rows.filter((r) => {
+        const exp = r.config.expiresAt;
+        return types.includes(r.type) && !r.isActive && typeof exp === 'number' && /^[0-9]{1,15}$/.test(String(exp)) && exp <= now;
+      });
+      for (const r of doomed) rows.splice(rows.indexOf(r), 1);
+      return doomed.length;
+    });
+    return rows;
+  }
+  const now = Date.UTC(2026, 11, 1);
+
+  it('borra los tokens de reset y de verificación vencidos y conserva los vigentes', async () => {
+    const rows = fakeTable([
+      { id: 'a', type: 'PASSWORD_RESET_TOKEN', isActive: false, config: { expiresAt: now - 1 } },
+      { id: 'b', type: 'EMAIL_VERIFICATION_TOKEN', isActive: false, config: { expiresAt: now - DAY } },
+      { id: 'c', type: 'PASSWORD_RESET_TOKEN', isActive: false, config: { expiresAt: now + 60_000 } },
+      { id: 'd', type: 'EMAIL_VERIFICATION_TOKEN', isActive: false, config: { expiresAt: now + DAY } },
+    ]);
+    expect(await purgeExpiredAuthTokens(now)).toBe(2);
+    expect(rows.map((r) => r.id)).toEqual(['c', 'd']);
+  });
+
+  it('no toca otros tipos (estado de verificación, stock de órdenes, OTP, configs) ni filas activas', async () => {
+    const rows = fakeTable([
+      { id: 'e', type: 'EMAIL_VERIFICATION', isActive: false, config: { users: {}, expiresAt: 1 } },
+      { id: 'f', type: 'ORDER_STOCK', isActive: false, config: { expiresAt: 1 } },
+      { id: 'g', type: 'BOOKING_OTP', isActive: false, config: { expiresAt: 1 } },
+      { id: 'h', type: 'PASSWORD_RESET_TOKEN', isActive: true, config: { expiresAt: 1 } },
+      { id: 'i', type: 'PASSWORD_RESET_TOKEN', isActive: false, config: { expiresAt: 'basura' } },
+    ]);
+    expect(await purgeExpiredAuthTokens(now)).toBe(0);
+    expect(rows).toHaveLength(5);
+  });
+
+  it('solo pasa los dos tipos de token de cuenta y el instante actual', async () => {
+    await purgeExpiredAuthTokens(now);
+    const params = exec.mock.calls[0].slice(1) as unknown[];
+    expect(params).toContainEqual(['PASSWORD_RESET_TOKEN', 'EMAIL_VERIFICATION_TOKEN']);
+    expect(params).toContain(now);
+  });
+
+  it('runPurge la incluye y la aísla de las otras', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    exec
+      .mockResolvedValueOnce(0)
+      .mockResolvedValueOnce(0)
+      .mockRejectedValueOnce(new Error('db'))
+      .mockResolvedValueOnce(4);
+    expect(await runPurge(now)).toEqual({ otps: 0, idempotency: 0, mercadopago: 0, authTokens: 4 });
+    err.mockRestore();
+    log.mockRestore();
   });
 });

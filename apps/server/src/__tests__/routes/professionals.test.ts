@@ -20,14 +20,22 @@ vi.mock('../../lib/prisma', () => ({
       update: vi.fn(),
       delete: vi.fn(),
     },
-    user: { findFirst: vi.fn(), create: vi.fn() },
+    user: { findFirst: vi.fn(), create: vi.fn(), update: vi.fn() },
+    teamMember: { findFirst: vi.fn() },
     schedule: { findFirst: vi.fn() },
     booking: { findMany: vi.fn() },
     service: { findFirst: vi.fn(), count: vi.fn() },
   },
 }));
 
+// Revocación de sesiones: se verifica que el DELETE la pida para la cuenta del profesional.
+vi.mock('../../services/auth/revocation', () => ({
+  revokeUserSessions: vi.fn(async () => undefined),
+  isSessionRevoked: vi.fn(async () => false),
+}));
+
 import { prisma } from '../../lib/prisma';
+import { revokeUserSessions } from '../../services/auth/revocation';
 import { professionalsRouter } from '../../routes/professionals';
 import { errorHandler } from '../../middleware/errorHandler';
 
@@ -330,6 +338,77 @@ describe('routes/professionals', () => {
       const res = await request(app).delete('/api/professionals/no-existe').set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(404);
+      expect(prisma.user.update).not.toHaveBeenCalled();
+    });
+
+    const proUser = { id: 'u_pro', role: 'PROFESSIONAL', email: 'pro@x.com', businessId: 'biz_1', isActive: true };
+
+    it('desactiva la cuenta del profesional (sin equipo) y revoca sus sesiones al borrarlo', async () => {
+      mock(prisma.professional.findUnique).mockResolvedValue({ id: 'p1', _count: { bookings: 0 }, user: proUser });
+      mock(prisma.teamMember.findFirst).mockResolvedValue(null);
+      mock(prisma.professional.delete).mockResolvedValue({});
+
+      const res = await request(app).delete('/api/professionals/p1').set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(204);
+      expect(prisma.user.update).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: 'u_pro' }, data: { isActive: false } }),
+      );
+      expect(revokeUserSessions).toHaveBeenCalledWith('biz_1', 'u_pro');
+      expect(prisma.teamMember.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { businessId: 'biz_1', email: 'pro@x.com', status: 'ACTIVE' } }),
+      );
+    });
+
+    it('también la desactiva cuando el profesional tiene reservas (solo se oculta la ficha)', async () => {
+      mock(prisma.professional.findUnique).mockResolvedValue({ id: 'p1', _count: { bookings: 3 }, user: proUser });
+      mock(prisma.teamMember.findFirst).mockResolvedValue(null);
+      mock(prisma.professional.update).mockResolvedValue({});
+
+      const res = await request(app).delete('/api/professionals/p1').set('Authorization', `Bearer ${token}`);
+
+      expect(res.status).toBe(200);
+      expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({ data: { isActive: false } }));
+      expect(revokeUserSessions).toHaveBeenCalledWith('biz_1', 'u_pro');
+    });
+
+    it('NO desactiva a un ADMIN que además figuraba como profesional', async () => {
+      mock(prisma.professional.findUnique).mockResolvedValue({
+        id: 'p1', _count: { bookings: 0 }, user: { ...proUser, role: 'ADMIN' },
+      });
+      mock(prisma.professional.delete).mockResolvedValue({});
+
+      await request(app).delete('/api/professionals/p1').set('Authorization', `Bearer ${token}`);
+
+      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(revokeUserSessions).not.toHaveBeenCalled();
+    });
+
+    it('NO desactiva a un miembro ACTIVO del equipo (su acceso se maneja desde Equipo)', async () => {
+      mock(prisma.professional.findUnique).mockResolvedValue({ id: 'p1', _count: { bookings: 0 }, user: proUser });
+      mock(prisma.teamMember.findFirst).mockResolvedValue({ id: 'm1' });
+      mock(prisma.professional.delete).mockResolvedValue({});
+
+      await request(app).delete('/api/professionals/p1').set('Authorization', `Bearer ${token}`);
+
+      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(revokeUserSessions).not.toHaveBeenCalled();
+    });
+
+    it('no toca una cuenta de OTRO negocio ni una ya desactivada', async () => {
+      mock(prisma.professional.findUnique).mockResolvedValueOnce({
+        id: 'p1', _count: { bookings: 0 }, user: { ...proUser, businessId: 'biz_otro' },
+      });
+      mock(prisma.professional.delete).mockResolvedValue({});
+      await request(app).delete('/api/professionals/p1').set('Authorization', `Bearer ${token}`);
+
+      mock(prisma.professional.findUnique).mockResolvedValueOnce({
+        id: 'p1', _count: { bookings: 0 }, user: { ...proUser, isActive: false },
+      });
+      await request(app).delete('/api/professionals/p1').set('Authorization', `Bearer ${token}`);
+
+      expect(prisma.user.update).not.toHaveBeenCalled();
+      expect(revokeUserSessions).not.toHaveBeenCalled();
     });
   });
 });

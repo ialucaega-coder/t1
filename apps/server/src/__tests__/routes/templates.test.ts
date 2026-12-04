@@ -23,20 +23,13 @@ vi.mock('../../lib/prisma', () => ({
   },
 }));
 
-vi.mock('../../middleware/auth', () => ({
+// requireStaff es el REAL; el rol sale del header x-role (default ADMIN).
+vi.mock('../../middleware/auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../middleware/auth')>()),
   requireAuth: (req: Request, _res: Response, next: NextFunction) => {
-    req.auth = { userId: 'user_1', businessId: 'biz_1', role: 'ADMIN' };
+    req.auth = { userId: 'user_1', businessId: 'biz_1', role: String(req.header('x-role') ?? 'ADMIN') as 'ADMIN' };
     next();
   },
-  requireRole:
-    (...roles: string[]) =>
-    (req: Request, res: Response, next: NextFunction) => {
-      if (!roles.includes(req.auth?.role ?? '')) {
-        res.status(403).json({ error: 'Insufficient permissions' });
-        return;
-      }
-      next();
-    },
 }));
 
 import { prisma } from '../../lib/prisma';
@@ -180,5 +173,61 @@ describe('routes/templates', () => {
       expect(res.status).toBe(404);
       expect(prisma.template.delete).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('routes/templates: permisos (solo staff; prompts solo ADMIN)', () => {
+  const app = buildApp();
+  const promptRow = { ...templateRow, id: 'tpl_prompt', type: 'prompt' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    ['GET', () => request(app).get('/api/templates')],
+    ['POST', () => request(app).post('/api/templates').send({ name: 'x', content: 'y', type: 'whatsapp' })],
+    ['PATCH', () => request(app).patch('/api/templates/tpl_1').send({ name: 'x' })],
+    ['DELETE', () => request(app).delete('/api/templates/tpl_1')],
+  ])('un CLIENT (cliente final o VIEWER) recibe 403 en %s y no toca la base', async (_m, call) => {
+    const res = await call().set('x-role', 'CLIENT');
+    expect(res.status).toBe(403);
+    expect(prisma.template.findMany).not.toHaveBeenCalled();
+    expect(prisma.template.findFirst).not.toHaveBeenCalled();
+    expect(prisma.template.create).not.toHaveBeenCalled();
+    expect(prisma.template.delete).not.toHaveBeenCalled();
+  });
+
+  it('un PROFESSIONAL lee, crea, edita y borra plantillas comunes', async () => {
+    mock(prisma.template.findMany).mockResolvedValue([templateRow]);
+    mock(prisma.template.create).mockResolvedValue(templateRow);
+    mock(prisma.template.findFirst).mockResolvedValue(templateRow);
+    mock(prisma.template.update).mockResolvedValue(templateRow);
+    mock(prisma.template.delete).mockResolvedValue(templateRow);
+
+    expect((await request(app).get('/api/templates').set('x-role', 'PROFESSIONAL')).status).toBe(200);
+    expect((await request(app).post('/api/templates').set('x-role', 'PROFESSIONAL').send({ name: 'x', content: 'y', type: 'whatsapp' })).status).toBe(201);
+    expect((await request(app).patch('/api/templates/tpl_1').set('x-role', 'PROFESSIONAL').send({ name: 'x' })).status).toBe(200);
+    expect((await request(app).delete('/api/templates/tpl_1').set('x-role', 'PROFESSIONAL')).status).toBe(204);
+  });
+
+  it('un PROFESSIONAL NO edita ni borra un prompt del bot (403); un ADMIN sí', async () => {
+    mock(prisma.template.findFirst).mockResolvedValue(promptRow);
+    mock(prisma.template.update).mockResolvedValue(promptRow);
+    mock(prisma.template.delete).mockResolvedValue(promptRow);
+
+    expect((await request(app).patch('/api/templates/tpl_prompt').set('x-role', 'PROFESSIONAL').send({ content: 'otro' })).status).toBe(403);
+    expect((await request(app).delete('/api/templates/tpl_prompt').set('x-role', 'PROFESSIONAL')).status).toBe(403);
+    expect(prisma.template.update).not.toHaveBeenCalled();
+    expect(prisma.template.delete).not.toHaveBeenCalled();
+
+    expect((await request(app).patch('/api/templates/tpl_prompt').send({ content: 'otro' })).status).toBe(200);
+    expect((await request(app).delete('/api/templates/tpl_prompt')).status).toBe(204);
+  });
+
+  it('por esta ruta no se puede crear un prompt (el tipo no está permitido)', async () => {
+    const res = await request(app).post('/api/templates').send({ name: 'x', content: 'y', type: 'prompt' });
+    expect(res.status).toBe(400);
+    expect(prisma.template.create).not.toHaveBeenCalled();
   });
 });

@@ -16,9 +16,17 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 
-vi.mock('../../lib/prisma', () => ({
-  prisma: { user: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() } },
-}));
+// PATCH /me con cambio de contraseña corre en una transacción (también invalida los
+// links de reset pendientes): $transaction ejecuta el callback con el mismo mock.
+vi.mock('../../lib/prisma', () => {
+  const prisma: Record<string, unknown> = {
+    user: { findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    connection: { deleteMany: vi.fn(async () => ({ count: 0 })) },
+    $executeRaw: vi.fn(async () => 1),
+  };
+  prisma.$transaction = vi.fn(async (cb: (tx: unknown) => unknown) => cb(prisma));
+  return { prisma };
+});
 
 // Rate limiting pass-through (su contador in-memory se acumularía entre tests).
 vi.mock('../../middleware/rateLimit', () => ({

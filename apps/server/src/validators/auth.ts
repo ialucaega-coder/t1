@@ -78,6 +78,32 @@ export const acceptInviteSchema = z.object({
   password: passwordSchema,
 });
 
+/**
+ * Pedido de restablecer contraseña. Solo el email (normalizado y acotado): cualquier
+ * otro campo se descarta. La respuesta es siempre la misma, exista o no la cuenta.
+ */
+export const forgotPasswordSchema = z.object({
+  email: z.string().max(254).pipe(normalizedEmail),
+});
+
+/**
+ * Canje del link de restablecer: token (formato validado en el servicio; cualquier
+ * problema responde el mismo error genérico) y la nueva contraseña con la MISMA política
+ * que el registro.
+ */
+export const resetPasswordSchema = z.object({
+  token: z.string().min(1).max(200),
+  password: passwordSchema,
+});
+
+/** Canje del link de verificación de email. */
+export const verifyEmailSchema = z.object({
+  token: z.string().min(1).max(200),
+});
+
 export type RegisterInput = z.infer<typeof registerSchema>;
+export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>;
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>;
+export type VerifyEmailInput = z.infer<typeof verifyEmailSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type AcceptInviteInput = z.infer<typeof acceptInviteSchema>;

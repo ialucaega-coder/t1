@@ -4,6 +4,8 @@ import { requireAuth, requireRole, STAFF_ROLES } from '../middleware/auth';
 import { validate } from '../middleware/validate';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { prisma } from '../lib/prisma';
+import { hasPanelAccess } from '../services/auth/panelAccess';
+import { revokeUserSessions } from '../services/auth/revocation';
 import type { Prisma } from '@prisma/client';
 import { bookingDateKey, minutesToTime, overlaps, timeToMinutes } from '../services/bookings/time';
 
@@ -253,9 +255,22 @@ router.delete(
 
     const existing = await prisma.professional.findUnique({
       where: { id, businessId },
-      include: { _count: { select: { bookings: true } } },
+      include: {
+        _count: { select: { bookings: true } },
+        user: { select: { id: true, role: true, email: true, businessId: true, isActive: true } },
+      },
     });
     if (!existing) throw new AppError(404, 'Professional not found');
+
+    // El User que se creó para el profesional (passwordHash '') no debe quedar como cuenta
+    // viva: se desactiva y se revocan sus sesiones. EXCEPCIÓN: si esa persona es del
+    // equipo (ADMIN, o TeamMember ACTIVE con su email), quitar su ficha de profesional no
+    // le quita el acceso al panel; eso se hace desde Equipo.
+    const user = existing.user;
+    if (user && user.businessId === businessId && user.isActive && !(await hasPanelAccess(user))) {
+      await prisma.user.update({ where: { id: user.id }, data: { isActive: false }, select: { id: true } });
+      await revokeUserSessions(businessId, user.id);
+    }
 
     if (existing._count.bookings > 0) {
       await prisma.professional.update({

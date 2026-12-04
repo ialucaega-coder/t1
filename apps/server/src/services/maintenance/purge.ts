@@ -10,6 +10,9 @@
  *    cobro generado y otra por pago registrado (clave de idempotencia). TTL de
  *    180 días (ver MP_ROWS_TTL_DAYS en services/mercadopago/cobros.ts): los links
  *    no vencen, así que el cobro tiene que seguir vivo para reconocer un pago tardío.
+ *  - Tokens de cuenta (`PASSWORD_RESET_TOKEN`, 1 h, y `EMAIL_VERIFICATION_TOKEN`, 48 h):
+ *    una fila por link mandado por mail (services/auth/singleUseTokens.ts). El canje las
+ *    borra; las que nadie usó se borran apenas vencen (solo guardan un hash).
  *
  * Todas son `Connection` ocultas (isActive=false) y todas comparten la tabla con
  * las configuraciones reales de los negocios; el `type` y `isActive=false`
@@ -27,10 +30,13 @@ import {
   IDEMP_TYPE_TRANSACTION,
 } from '../../lib/idempotency';
 import { MP_COBRO_TYPE, MP_PAYMENT_IDEMP_TYPE, MP_ROWS_TTL_DAYS } from '../mercadopago/cobros';
+import { PASSWORD_RESET_TOKEN_TYPE } from '../auth/passwordReset';
+import { EMAIL_VERIFICATION_TOKEN_TYPE } from '../auth/emailVerification';
 
 const OTP_TYPE = 'BOOKING_OTP'; // mismo valor que lib/otp.ts
 const IDEMPOTENCY_TYPES = [IDEMP_TYPE_ORDER, IDEMP_TYPE_TRANSACTION, IDEMP_TYPE_MRGO];
 const MERCADOPAGO_TYPES = [MP_COBRO_TYPE, MP_PAYMENT_IDEMP_TYPE];
+export const AUTH_TOKEN_TYPES = [PASSWORD_RESET_TOKEN_TYPE, EMAIL_VERIFICATION_TOKEN_TYPE];
 
 /** Un OTP vencido se conserva 1 h más (margen para el error "expirado" en vez de "no existe"). */
 const OTP_GRACE_MS = 60 * 60 * 1000;
@@ -102,15 +108,33 @@ export async function purgeOldMercadoPagoRows(now: number = Date.now()): Promise
   );
 }
 
+/**
+ * Borra los tokens de cuenta (reset de contraseña, verificación de email) ya vencidos.
+ * `expiresAt` es epoch ms en el JSON; un valor no numérico no matchea (no se toca).
+ */
+export async function purgeExpiredAuthTokens(now: number = Date.now()): Promise<number> {
+  return deleteInBatches(() =>
+    prisma.$executeRaw`
+      DELETE FROM "connections" WHERE id IN (
+        SELECT id FROM "connections"
+        WHERE type = ANY(${AUTH_TOKEN_TYPES}) AND "isActive" = false
+          AND CASE WHEN (config->>'expiresAt') ~ '^[0-9]{1,15}$'
+                   THEN (config->>'expiresAt')::bigint END <= ${now}
+        LIMIT ${BATCH_SIZE}
+      )`,
+  );
+}
+
 export interface PurgeSummary {
   otps: number;
   idempotency: number;
   mercadopago: number;
+  authTokens: number;
 }
 
 /** Corre todas las purgas. Cada una falla por separado sin frenar a la otra. */
 export async function runPurge(now: number = Date.now()): Promise<PurgeSummary> {
-  const summary: PurgeSummary = { otps: 0, idempotency: 0, mercadopago: 0 };
+  const summary: PurgeSummary = { otps: 0, idempotency: 0, mercadopago: 0, authTokens: 0 };
   try {
     summary.otps = await purgeExpiredOtps(now);
   } catch (err) {
@@ -126,9 +150,14 @@ export async function runPurge(now: number = Date.now()): Promise<PurgeSummary> 
   } catch (err) {
     console.error('[purge] cobros/pagos de MercadoPago:', err);
   }
-  if (summary.otps || summary.idempotency || summary.mercadopago) {
+  try {
+    summary.authTokens = await purgeExpiredAuthTokens(now);
+  } catch (err) {
+    console.error('[purge] tokens de cuenta vencidos:', err);
+  }
+  if (summary.otps || summary.idempotency || summary.mercadopago || summary.authTokens) {
     console.log(
-      `[purge] borrados ${summary.otps} OTP vencidos, ${summary.idempotency} claves de idempotencia viejas y ${summary.mercadopago} filas viejas de MercadoPago`,
+      `[purge] borrados ${summary.otps} OTP vencidos, ${summary.idempotency} claves de idempotencia viejas, ${summary.mercadopago} filas viejas de MercadoPago y ${summary.authTokens} tokens de cuenta vencidos`,
     );
   }
   return summary;

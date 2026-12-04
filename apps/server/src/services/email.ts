@@ -7,10 +7,14 @@ import {
   invoiceTemplate,
   genericNotificationTemplate,
   teamInviteTemplate,
+  passwordResetTemplate,
+  emailVerificationTemplate,
   type BookingEmailData,
   type OrderEmailData,
   type InvoiceEmailData,
   type TeamInviteEmailData,
+  type PasswordResetEmailData,
+  type EmailVerificationEmailData,
 } from './email-templates';
 
 // ─── Configuración ──────────────────────────────────────────────────
@@ -166,5 +170,32 @@ export async function sendTeamInviteEmail(
     // el dominio oficial; no puede viajar en el asunto (phishing / saltos de línea).
     subject: 'Te invitaron a unirte a un equipo en Mr. Go Assistance',
     html: teamInviteTemplate(invite),
+  });
+}
+
+/**
+ * Mail para restablecer la contraseña. El link lleva el token (secreto): este módulo
+ * nunca lo loguea (solo destinatario y asunto). Asunto fijo.
+ */
+export async function sendPasswordResetEmail(
+  to: string,
+  data: PasswordResetEmailData
+): Promise<boolean> {
+  return send({
+    to,
+    subject: 'Restablecé tu contraseña de Mr. Go Assistance',
+    html: passwordResetTemplate(data),
+  });
+}
+
+/** Mail de verificación de email (link con el token en el fragmento). Asunto fijo. */
+export async function sendEmailVerificationEmail(
+  to: string,
+  data: EmailVerificationEmailData
+): Promise<boolean> {
+  return send({
+    to,
+    subject: 'Confirmá tu email en Mr. Go Assistance',
+    html: emailVerificationTemplate(data),
   });
 }

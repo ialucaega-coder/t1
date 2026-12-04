@@ -98,3 +98,32 @@ describe('lib/api/auth — funciones 2FA', () => {
     expect(post).toHaveBeenCalledWith('/auth/2fa/disable', { code: '654321' });
   });
 });
+
+describe('lib/api/auth — recuperar contraseña y verificar email', () => {
+  it('forgotPassword pega a /auth/forgot-password solo con el email', async () => {
+    post.mockResolvedValue({ message: 'x' });
+    await authApi.forgotPassword('ana@example.com');
+    expect(post).toHaveBeenCalledWith('/auth/forgot-password', { email: 'ana@example.com' });
+  });
+
+  it('resetPassword manda token y contraseña y limpia el token local (sesiones revocadas)', async () => {
+    post.mockResolvedValue({ message: 'ok' });
+    await authApi.resetPassword('TOKEN', 'NuevaClave123');
+    expect(post).toHaveBeenCalledWith('/auth/reset-password', { token: 'TOKEN', password: 'NuevaClave123' });
+    expect(setToken).toHaveBeenCalledWith(null);
+  });
+
+  it('resetPassword fallido NO toca el token local', async () => {
+    post.mockRejectedValue(new Error('El link para restablecer la contraseña no es válido'));
+    await expect(authApi.resetPassword('T', 'NuevaClave123')).rejects.toThrow();
+    expect(setToken).not.toHaveBeenCalled();
+  });
+
+  it('verifyEmail y resendVerification pegan a sus rutas', async () => {
+    post.mockResolvedValue({});
+    await authApi.verifyEmail('TOKEN');
+    expect(post).toHaveBeenCalledWith('/auth/verify-email', { token: 'TOKEN' });
+    await authApi.resendVerification();
+    expect(post).toHaveBeenCalledWith('/auth/resend-verification', {});
+  });
+});

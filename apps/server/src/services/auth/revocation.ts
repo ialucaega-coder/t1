@@ -20,6 +20,7 @@
  * token en vez de bloquear a todos los usuarios ante una caída puntual — la
  * revocación es una mejora de seguridad, no debe tumbar la disponibilidad.
  */
+import type { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma';
 import { cache, cacheKey } from '../../lib/cache';
 import { lockSingleton } from '../../lib/singletonLock';
@@ -139,46 +140,77 @@ export async function revokeUserSessions(
   userId: string,
   cutoffMs: number = Date.now()
 ): Promise<void> {
-  await prisma.$transaction(async (tx) => {
-    await lockSingleton(tx, businessId, REVOCATION_TYPE);
-    let conn = await tx.connection.findFirst({
-      where: { businessId, type: REVOCATION_TYPE },
-      select: { id: true },
-      orderBy: { id: 'asc' },
-    });
+  const afterCommit = await prisma.$transaction((tx) => revokeUserSessionsTx(tx, businessId, userId, cutoffMs));
+  afterCommit();
+}
 
-    if (!conn) {
-      conn = await tx.connection.create({
-        data: {
-          name: REVOCATION_NAME,
-          type: REVOCATION_TYPE,
-          icon: 'ShieldOff',
-          isActive: true,
-          config: { validFrom: {} } as unknown as object,
-          businessId,
-        },
-        select: { id: true },
-      });
-    } else {
-      await tx.$queryRaw`SELECT id FROM "connections" WHERE id = ${conn.id} FOR UPDATE`;
-    }
-
-    const fresh = await tx.connection.findUnique({ where: { id: conn.id }, select: { config: true } });
-    const map = pruneExpired(normalize(fresh?.config), Date.now(), userId);
-    map[userId] = cutoffMs;
-
-    await tx.connection.update({
-      where: { id: conn.id },
-      data: { config: { validFrom: map } as unknown as object, isActive: true },
-    });
-
-    // Refresca la caché de esta instancia para que el corte aplique ya mismo.
-    cache.set(cacheKeyFor(businessId), map, CACHE_TTL_MS);
+/**
+ * Escribe el corte DENTRO de una transacción ajena (p. ej. el canje del reset de
+ * contraseña: la clave nueva y la revocación se commitean juntas o no se commitea
+ * ninguna). Devuelve lo que hay que correr DESPUÉS del commit: refrescar la caché de
+ * esta instancia y cortar los sockets del usuario. Nunca llamarlo antes del commit: si
+ * la transacción se revierte, la caché quedaría con un corte que no existe.
+ *
+ * Lock: SESSION_REVOCATION (va al FINAL de cualquier orden de locks que lo use).
+ */
+export async function revokeUserSessionsTx(
+  tx: Prisma.TransactionClient,
+  businessId: string,
+  userId: string,
+  cutoffMs: number = Date.now()
+): Promise<() => void> {
+  await lockSingleton(tx, businessId, REVOCATION_TYPE);
+  let conn = await tx.connection.findFirst({
+    where: { businessId, type: REVOCATION_TYPE },
+    select: { id: true },
+    orderBy: { id: 'asc' },
   });
 
-  // Los sockets abiertos del usuario también se cortan (si no, un empleado dado de
-  // baja seguiría recibiendo eventos en vivo hasta cerrar la pestaña). Al reconectar,
-  // el handshake revalida la sesión: con el cutoff de un cambio de contraseña, la
-  // sesión actual (emitida después) sigue valiendo y vuelve sola.
-  disconnectUserSockets(businessId, userId);
+  if (!conn) {
+    conn = await tx.connection.create({
+      data: {
+        name: REVOCATION_NAME,
+        type: REVOCATION_TYPE,
+        icon: 'ShieldOff',
+        isActive: true,
+        config: { validFrom: {} } as unknown as object,
+        businessId,
+      },
+      select: { id: true },
+    });
+  } else {
+    await tx.$queryRaw`SELECT id FROM "connections" WHERE id = ${conn.id} FOR UPDATE`;
+  }
+
+  const fresh = await tx.connection.findUnique({ where: { id: conn.id }, select: { config: true } });
+  const map = pruneExpired(normalize(fresh?.config), Date.now(), userId);
+  map[userId] = cutoffMs;
+
+  await tx.connection.update({
+    where: { id: conn.id },
+    data: { config: { validFrom: map } as unknown as object, isActive: true },
+  });
+
+  return () => {
+    // Refresca la caché de esta instancia para que el corte aplique ya mismo.
+    cache.set(cacheKeyFor(businessId), map, CACHE_TTL_MS);
+    // Los sockets abiertos del usuario también se cortan (si no, un empleado dado de
+    // baja seguiría recibiendo eventos en vivo hasta cerrar la pestaña). Al reconectar,
+    // el handshake revalida la sesión.
+    disconnectUserSockets(businessId, userId);
+  };
+}
+
+/**
+ * Corte vigente del usuario leído de la base (SIN caché). Lo usa el login para no
+ * emitir un token del lado revocado cuando el corte cayó en el mismo segundo. Lanza
+ * ante error de DB (el caller decide; el login hace fail open).
+ */
+export async function getSessionCutoffFresh(businessId: string, userId: string): Promise<number | undefined> {
+  const conn = await prisma.connection.findFirst({
+    where: { businessId, type: REVOCATION_TYPE },
+    select: { config: true },
+    orderBy: { id: 'asc' },
+  });
+  return normalize(conn?.config)[userId];
 }

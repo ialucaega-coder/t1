@@ -277,3 +277,63 @@ export function teamInviteTemplate(rawData: TeamInviteEmailData): string {
 
   return baseLayout(content, `Te invitaron a ${escapeHtml(data.businessName)} en Mr. Go Assistance`);
 }
+
+export interface PasswordResetEmailData {
+  /** Link para restablecer (contiene el token en el fragmento). */
+  resetUrl: string;
+  /** Vigencia legible (ej. "1 hora"). */
+  ttlLabel: string;
+}
+
+/** Botón principal reutilizable de los mails de cuenta. */
+function actionButton(url: string, label: string): string {
+  return `<table role="presentation" cellspacing="0" cellpadding="0" style="margin:24px auto;">
+      <tr>
+        <td style="background-color:${BRAND_COLOR};border-radius:8px;text-align:center;">
+          <a href="${escapeHtml(url)}" style="display:inline-block;padding:12px 32px;color:#FFFFFF;font-size:16px;font-weight:600;text-decoration:none;">
+            ${escapeHtml(label)}
+          </a>
+        </td>
+      </tr>
+    </table>`;
+}
+
+export function passwordResetTemplate(data: PasswordResetEmailData): string {
+  const content = `
+    <h2 style="margin:0 0 16px;font-size:22px;color:${DARK_BG};">Restablecer tu contraseña</h2>
+    <p style="margin:0 0 16px;">Recibimos un pedido para restablecer la contraseña de tu cuenta en Mr. Go Assistance.</p>
+    ${actionButton(data.resetUrl, 'Elegir una contraseña nueva')}
+    <p style="margin:0 0 8px;font-size:14px;color:${MUTED_COLOR};">
+      El link se puede usar una sola vez y vence en ${escapeHtml(data.ttlLabel)}. Al cambiarla se cierran todas tus sesiones abiertas.
+    </p>
+    <p style="margin:0;font-size:14px;color:${MUTED_COLOR};">
+      Si no lo pediste vos, ignorá este mail: tu contraseña no cambia.
+    </p>`;
+
+  return baseLayout(content, 'Restablecé tu contraseña de Mr. Go Assistance');
+}
+
+export interface EmailVerificationEmailData {
+  /** Nombre del usuario (se sanea y escapa). */
+  userName: string;
+  /** Link de verificación (contiene el token en el fragmento). */
+  verifyUrl: string;
+  /** Vigencia legible (ej. "48 horas"). */
+  ttlLabel: string;
+}
+
+export function emailVerificationTemplate(rawData: EmailVerificationEmailData): string {
+  const name = safeDisplayName(rawData.userName ?? '', 60);
+  const content = `
+    <h2 style="margin:0 0 16px;font-size:22px;color:${DARK_BG};">Confirmá tu email</h2>
+    <p style="margin:0 0 16px;">Hola${name ? ` <strong>${escapeHtml(name)}</strong>` : ''}, confirmá que este es tu email para proteger tu cuenta de Mr. Go Assistance y poder recuperarla si olvidás la contraseña.</p>
+    ${actionButton(rawData.verifyUrl, 'Confirmar mi email')}
+    <p style="margin:0 0 8px;font-size:14px;color:${MUTED_COLOR};">
+      El link se puede usar una sola vez y vence en ${escapeHtml(rawData.ttlLabel)}. Podés pedir otro desde el panel.
+    </p>
+    <p style="margin:0;font-size:14px;color:${MUTED_COLOR};">
+      Si no creaste una cuenta, ignorá este mail.
+    </p>`;
+
+  return baseLayout(content, 'Confirmá tu email en Mr. Go Assistance');
+}

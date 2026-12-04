@@ -13,6 +13,7 @@ const authApi = vi.hoisted(() => ({
   register: vi.fn(),
   updateProfile: vi.fn(),
   logout: vi.fn(),
+  resendVerification: vi.fn(),
 }));
 
 vi.mock('@/lib/api/index', () => ({ authApi, httpClient }));
@@ -79,5 +80,52 @@ describe('lib/api/auth login: cuenta bloqueada', () => {
 
     await expect(result.current.login('ana@x.com', 'mala')).rejects.toThrow('Invalid credentials');
     expect(result.current.isAuthenticated).toBe(false);
+  });
+});
+
+describe('AuthProvider: verificación de email', () => {
+  // JWT con exp futuro (el contexto lo decodifica antes de llamar a /auth/me).
+  const fakeJwt = `x.${btoa(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 }))}.y`;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('toma emailVerificationPending de /auth/me', async () => {
+    httpClient.getToken.mockReturnValue(fakeJwt);
+    authApi.getMe.mockResolvedValue({ user, business, emailVerificationPending: true });
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.emailVerificationPending).toBe(true);
+
+    act(() => result.current.markEmailVerified());
+    expect(result.current.emailVerificationPending).toBe(false);
+  });
+
+  it('sin el campo (backend viejo o cuenta previa) queda en false', async () => {
+    httpClient.getToken.mockReturnValue(fakeJwt);
+    authApi.getMe.mockResolvedValue({ user, business });
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.emailVerificationPending).toBe(false);
+  });
+
+  it('el registro deja el aviso pendiente y el reenvío lo actualiza', async () => {
+    httpClient.getToken.mockReturnValue(null);
+    authApi.register.mockResolvedValue({ token: 't', user, business, emailVerificationPending: true });
+    const { result } = renderHook(() => useAuth(), { wrapper });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await act(async () => {
+      await result.current.register({ email: 'a@x.com', password: 'Clave1234', name: 'Ana', businessName: 'N' });
+    });
+    expect(result.current.emailVerificationPending).toBe(true);
+
+    authApi.resendVerification.mockResolvedValue({ emailVerificationPending: false, sent: false });
+    let out: { sent: boolean } | undefined;
+    await act(async () => {
+      out = await result.current.resendVerification();
+    });
+    expect(out).toEqual({ sent: false });
+    expect(result.current.emailVerificationPending).toBe(false);
   });
 });

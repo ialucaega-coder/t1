@@ -23,13 +23,43 @@ export async function login(email: string, password: string, twoFactorCode?: str
 }
 
 export async function register(data: { email: string; password: string; name: string; businessName: string }) {
-  const res = await httpClient.post<{ token: string; user: User; business: Business }>('/auth/register', data);
+  const res = await httpClient.post<{ token: string; user: User; business: Business; emailVerificationPending?: boolean }>(
+    '/auth/register',
+    data,
+  );
   httpClient.setToken(res.token);
   return res;
 }
 
 export function getMe() {
-  return httpClient.get<{ user: User; business: Business }>('/auth/me');
+  return httpClient.get<{ user: User; business: Business; emailVerificationPending?: boolean }>('/auth/me');
+}
+
+// --- Recuperar contraseña ---
+
+// Pide el link para restablecer la contraseña. La API responde SIEMPRE lo mismo, exista
+// o no la cuenta: la pantalla muestra ese mensaje tal cual.
+export function forgotPassword(email: string) {
+  return httpClient.post<{ message: string }>('/auth/forgot-password', { email });
+}
+
+// Canjea el link (token del fragmento) y fija la contraseña nueva. El server revoca
+// TODAS las sesiones: limpiamos el token local para no seguir con uno revocado.
+export async function resetPassword(token: string, password: string) {
+  const res = await httpClient.post<{ message: string }>('/auth/reset-password', { token, password });
+  httpClient.setToken(null);
+  return res;
+}
+
+// --- Verificación de email (no bloqueante) ---
+
+export function verifyEmail(token: string) {
+  return httpClient.post<{ verified: boolean }>('/auth/verify-email', { token });
+}
+
+// Reenvía el mail de verificación al usuario logueado (emite un link nuevo).
+export function resendVerification() {
+  return httpClient.post<{ emailVerificationPending: boolean; sent: boolean }>('/auth/resend-verification', {});
 }
 
 // Respuesta de PATCH /auth/me. Si se cambió la contraseña el server revoca la sesión actual y

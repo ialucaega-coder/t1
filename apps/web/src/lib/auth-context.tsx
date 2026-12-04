@@ -9,6 +9,12 @@ interface AuthState {
   business: Business | null;
   isLoading: boolean;
   isAuthenticated: boolean;
+  /** El usuario se registró con la verificación de email vigente y todavía no confirmó. */
+  emailVerificationPending: boolean;
+  /** Reenvía el mail de verificación. Devuelve si salió. */
+  resendVerification: () => Promise<{ sent: boolean }>;
+  /** Marca localmente el email como verificado (tras canjear el link). */
+  markEmailVerified: () => void;
   login: (email: string, password: string, twoFactorCode?: string) => Promise<{ twoFactorRequired?: boolean }>;
   register: (data: { email: string; password: string; name: string; businessName: string }) => Promise<void>;
   updateProfile: (data: { name?: string; currentPassword?: string; newPassword?: string }) => Promise<void>;
@@ -21,6 +27,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [business, setBusiness] = useState<Business | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [emailVerificationPending, setEmailVerificationPending] = useState(false);
 
   useEffect(() => {
     const token = httpClient.getToken();
@@ -45,6 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .then((res) => {
         setUser(res.user);
         setBusiness(res.business);
+        setEmailVerificationPending(res.emailVerificationPending === true);
       })
       .catch((err: unknown) => {
         // Solo cerramos sesión si el backend respondió 401 (token inválido o
@@ -75,7 +83,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const res = await authApi.register(data);
     setUser(res.user);
     setBusiness(res.business);
+    setEmailVerificationPending(res.emailVerificationPending === true);
   };
+
+  const resendVerification = async () => {
+    const res = await authApi.resendVerification();
+    // Si ya no estaba pendiente (verificó en otra pestaña), el aviso se va.
+    setEmailVerificationPending(res.emailVerificationPending === true);
+    return { sent: res.sent === true };
+  };
+
+  const markEmailVerified = () => setEmailVerificationPending(false);
 
   const updateProfile = async (data: { name?: string; currentPassword?: string; newPassword?: string }) => {
     const res = await authApi.updateProfile(data);
@@ -92,13 +110,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await authApi.logout();
     setUser(null);
     setBusiness(null);
+    setEmailVerificationPending(false);
     // Redirección completa a propósito: al cerrar sesión se descarta todo el estado en memoria.
     // eslint-disable-next-line @next/next/no-location-assign-relative-destination
     window.location.href = '/login';
   };
 
   return (
-    <AuthContext.Provider value={{ user, business, isLoading, isAuthenticated: !!user, login, register, updateProfile, logout }}>
+    <AuthContext.Provider value={{
+        user,
+        business,
+        isLoading,
+        isAuthenticated: !!user,
+        emailVerificationPending,
+        resendVerification,
+        markEmailVerified,
+        login,
+        register,
+        updateProfile,
+        logout,
+      }}>
       {children}
     </AuthContext.Provider>
   );
