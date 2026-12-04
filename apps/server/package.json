@@ -12,7 +12,7 @@
     "backfill:credentials": "tsx scripts/backfill-encrypt-credentials.ts"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.122.0",
+    "@anthropic-ai/sdk": "^1.16.0",
     "@node-rs/argon2": "^2.0.2",
     "@prisma/client": "^6.0.0",
     "@sentry/node": "^10.75.0",
