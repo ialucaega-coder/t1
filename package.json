@@ -23,13 +23,13 @@
   "devDependencies": {
     "prisma": "^6.0.0",
     "ts-node": "^10.9.2",
-    "turbo": "^2.1.0",
+    "turbo": "^2.11.13",
     "typescript": "^5.5.0"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.122.0",
     "@prisma/client": "^6.0.0",
-    "openai": "^7.8.0"
+    "openai": "^7.69.0"
   },
   "overrides": {
     "react": "19.3.0",
