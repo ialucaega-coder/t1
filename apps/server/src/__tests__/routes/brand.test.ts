@@ -11,6 +11,17 @@ import express from 'express';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 
+// requireAuth consulta la base (revocación de sesión y negocio suspendido) en cada request.
+// Se reemplazan por no-op: no es lo que se prueba en este archivo.
+vi.mock('../../services/auth/revocation', () => ({
+  isSessionRevoked: vi.fn(async () => false),
+  revokeUserSessions: vi.fn(async () => undefined),
+}));
+vi.mock('../../services/auth/businessStatus', () => ({
+  isBusinessActive: vi.fn(async () => true),
+  invalidateBusinessActive: vi.fn(),
+}));
+
 vi.mock('../../services/brand/config', () => ({
   loadBrandVoice: vi.fn(),
   saveBrandVoice: vi.fn(),
