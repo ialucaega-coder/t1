@@ -19,6 +19,18 @@ vi.mock('../../services/mercadopago/client', () => ({
   createPaymentPreference: vi.fn(),
 }));
 
+// requireAuth consulta la base (revocación de sesión y negocio suspendido) en cada request.
+// Sin base en los tests cada request tarda ~2 s (conexión fallida), lo que hace que los tests
+// de varias requests superen el timeout de 5 s. Se reemplazan por no-op (no es lo que se prueba acá).
+vi.mock('../../services/auth/revocation', () => ({
+  isSessionRevoked: vi.fn(async () => false),
+  revokeUserSessions: vi.fn(async () => undefined),
+}));
+vi.mock('../../services/auth/businessStatus', () => ({
+  isBusinessActive: vi.fn(async () => true),
+  invalidateBusinessActive: vi.fn(),
+}));
+
 // Gating por capacidad (consulta el plan en la base): se reemplaza por un control manual.
 const gate = vi.hoisted(() => ({ denied: new Set<string>() }));
 vi.mock('../../middleware/capability', () => ({
