@@ -95,7 +95,7 @@ export const AI_ENGINES: AIEngine[] = [
   },
   // ── Groq / DeepSeek / Mistral / Together / Perplexity / Cohere ─────────
   {
-    id: 'groq-llama-3.3-70b', name: 'Groq Llama 3.3 70B', provider: 'groq', model: 'llama-3.3-70b-versatile',
+    id: 'groq-llama-3.3-70b', name: 'Groq GPT-OSS 120B', provider: 'groq', model: 'openai/gpt-oss-120b',
     type: 'api', vision: false, kind: 'openai-compatible',
     baseURL: 'https://api.groq.com/openai/v1', keyEnv: 'GROQ_API_KEY', icon: 'Rocket',
   },
